@@ -1,3 +1,4 @@
+import { safeEqual } from '@/lib/security/safeCompare';
 import { SITE_URL } from '@/constants/SITE';
 
 const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
@@ -15,8 +16,16 @@ import crypto from 'node:crypto';
 /**
  * Creates a cryptographically signed OAuth state containing user ID and timestamp.
  */
+function oauthStateSecret(): string {
+  // SECURITY: no hard-coded fallback. Without a server secret, OAuth state cannot be
+  // created or verified (fail closed) instead of being forgeable with a public default.
+  const secret = process.env.GOOGLE_OAUTH_STATE_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  if (!secret) throw new Error('OAuth state secret is not configured.');
+  return secret;
+}
+
 export function createSignedOAuthState(userId: string): string {
-  const secret = process.env.SUPABASE_SERVICE_ROLE_KEY || 'chesshub-default-oauth-secret';
+  const secret = oauthStateSecret();
   const timestamp = Date.now().toString();
   const payload = `${userId}:${timestamp}`;
   const hmac = crypto.createHmac('sha256', secret).update(payload).digest('hex');
@@ -31,9 +40,9 @@ export function verifySignedOAuthState(state: string): { isValid: boolean; userI
     const parts = state.split(':');
     if (parts.length !== 3) return { isValid: false };
     const [userId, timestampStr, signature] = parts;
-    const secret = process.env.SUPABASE_SERVICE_ROLE_KEY || 'chesshub-default-oauth-secret';
+    const secret = oauthStateSecret();
     const expectedHmac = crypto.createHmac('sha256', secret).update(`${userId}:${timestampStr}`).digest('hex');
-    if (signature !== expectedHmac) return { isValid: false };
+    if (!safeEqual(signature, expectedHmac)) return { isValid: false };
 
     const timestamp = parseInt(timestampStr, 10);
     if (isNaN(timestamp) || Date.now() - timestamp > 15 * 60 * 1000) {

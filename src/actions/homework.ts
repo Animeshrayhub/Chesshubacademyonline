@@ -17,6 +17,22 @@ function serializeResult<T>(result: { success: true; data: T } | { success: fals
   };
 }
 
+// ── SECURITY guards ────────────────────────────────────────────────────────────
+// These actions use service-role database access, so the caller must be verified.
+type GuardFailure = { success: false; error: { message: string; code: string; status: number } };
+async function requireRole(roles: Array<'ADMIN' | 'COACH' | 'STUDENT'>): Promise<{ user: import('@/lib/supabase/auth').UserSessionProfile } | GuardFailure> {
+  const { getCurrentUser } = await import('@/lib/supabase/auth');
+  const user = await getCurrentUser();
+  if (!user || !user.isActive) {
+    return { success: false, error: { message: 'Please log in to continue.', code: 'UNAUTHENTICATED', status: 401 } };
+  }
+  if (!roles.includes(user.role)) {
+    return { success: false, error: { message: 'You do not have permission for this action.', code: 'FORBIDDEN', status: 403 } };
+  }
+  return { user };
+}
+const isGuardFailure = (r: unknown): r is GuardFailure => !!r && (r as GuardFailure).success === false;
+
 export async function listChaptersAction(workbookId: string) {
   const result = await homeworkService.listChapters(workbookId);
   return serializeResult(result);
@@ -61,6 +77,7 @@ export async function deleteHomeworkAction(id: string) {
 }
 
 export async function gradeHomeworkSubmissionAction(assignmentId: string, gradeScore: number, feedback: string, approveAndUnlock?: boolean) {
+  { const g = await requireRole(['ADMIN','COACH']); if (isGuardFailure(g)) return g as any; }
   const result = await homeworkService.gradeHomeworkSubmission(assignmentId, gradeScore, feedback, approveAndUnlock);
   if (result.success) {
     revalidatePath('/dashboard/coach/homework');
@@ -131,6 +148,7 @@ export async function importPgnToChapterAction(chapterId: string, pgnData: strin
 }
 
 export async function getChapterPuzzlesAdminAction(chapterId: string) {
+  { const g = await requireRole(['ADMIN','COACH']); if (isGuardFailure(g)) return g as any; }
   try {
     const { createSupabaseAdmin } = await import('@/lib/supabase/admin');
     const admin = createSupabaseAdmin();
@@ -212,6 +230,7 @@ export async function getChapterPuzzlesAdminAction(chapterId: string) {
 }
 
 export async function deleteChapterPuzzleAction(chapterId: string, puzzleId: string) {
+  { const g = await requireRole(['ADMIN','COACH']); if (isGuardFailure(g)) return g as any; }
   try {
     const { createSupabaseAdmin } = await import('@/lib/supabase/admin');
     const admin = createSupabaseAdmin();
@@ -363,6 +382,7 @@ export async function createPuzzleAction(data: any) {
 }
 
 export async function saveScannerApiKeyAction(apiKey: string, provider: string = 'gemini') {
+  { const g = await requireRole(['ADMIN']); if (isGuardFailure(g)) return g as any; }
   try {
     const { saveSystemConfig } = await import('@/utils/systemConfig');
     const updateData: Record<string, string> = {
@@ -392,6 +412,9 @@ export async function scanChessboardImageAction(
     modelName?: string;
   }
 ) {
+  { const g = await requireRole(['ADMIN','COACH']); if (isGuardFailure(g)) return g as any; }
+  // SECURITY: never let a caller point the server at an arbitrary URL (SSRF).
+  if (options?.localUrl) options = { ...options, localUrl: undefined };
   try {
     const { getSystemConfig } = await import('@/utils/systemConfig');
     const configMap = await getSystemConfig();
@@ -521,6 +544,7 @@ export async function scanChessboardImageAction(
 }
 
 export async function scanChessboardUrlAction(imageUrl: string) {
+  { const g = await requireRole(['ADMIN','COACH']); if (isGuardFailure(g)) return g as any; }
   try {
     const res = await fetch(imageUrl);
     if (!res.ok) {
@@ -792,6 +816,21 @@ export async function assignCourseToStudentAction(data: { courseId: string; stud
 }
 
 export async function getStudentTemplateAssignmentsAction(studentProfileId: string) {
+  const g = await requireRole(['ADMIN', 'COACH', 'STUDENT']);
+  if (isGuardFailure(g)) return g as any;
+  if (g.user.role === 'STUDENT') {
+    // SECURITY: a student may only read their own assignments.
+    const { createSupabaseAdmin } = await import('@/lib/supabase/admin');
+    const { data: own } = await createSupabaseAdmin()
+      .from('student_profiles')
+      .select('id')
+      .eq('id', studentProfileId)
+      .eq('user_id', g.user.id)
+      .maybeSingle();
+    if (!own) {
+      return { success: false as const, error: { message: 'You do not have permission for this action.', code: 'FORBIDDEN', status: 403 } } as any;
+    }
+  }
   return serializeResult(await hw.getStudentTemplateAssignments(studentProfileId));
 }
 
@@ -850,6 +889,7 @@ export async function assignPracticeGameToStudentAction(data: {
 }
 
 export async function getAllHomeworkChaptersAction() {
+  { const g = await requireRole(['ADMIN','COACH']); if (isGuardFailure(g)) return g as any; }
   try {
     const { createSupabaseAdmin } = await import('@/lib/supabase/admin');
     const admin = createSupabaseAdmin();

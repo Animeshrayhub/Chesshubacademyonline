@@ -81,6 +81,24 @@ export const PROFILES = [
   profile(IDS.adminPrefixStudent, 'admin@student-family.test', 'STUDENT', 'Prefix', 'Student'),
 ];
 
+export const CLASS_ID = '77777777-7777-4777-8777-777777777777';
+
+/** Extra tables served by the fake PostgREST (read-only fixtures for authorization checks). */
+export const TABLES = {
+  classes: [{ id: CLASS_ID, coach_id: 'cp-coach-one', status: 'SCHEDULED', zoom_join_url: 'https://zoom.us/j/12345678901', archived_at: null }],
+  coach_profiles: [{ id: 'cp-coach-one', user_id: IDS.coach }],
+  student_profiles: [
+    { id: 'sp-student-one', user_id: IDS.student },
+    { id: 'sp-prefix-student', user_id: IDS.adminPrefixStudent },
+  ],
+  class_students: [{ id: 'cs-1', class_id: CLASS_ID, student_id: 'sp-student-one', archived_at: null }],
+  live_sessions: [],
+  certificates: [
+    { id: 'cert-1', student_id: IDS.student, file_url: 'certs/student-one.pdf' },
+    { id: 'cert-2', student_id: IDS.adminPrefixStudent, file_url: 'certs/someone-else.pdf' },
+  ],
+};
+
 export function accessToken(userId, { secret = TEST_JWT_SECRET, expiresIn = 3600, extra = {}, alg = 'HS256' } = {}) {
   const user = USERS.find((u) => u.id === userId);
   return signJwt(

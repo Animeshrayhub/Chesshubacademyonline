@@ -2,6 +2,7 @@
 
 import { revalidatePath } from 'next/cache';
 import { getSystemConfig, saveSystemConfig } from '@/utils/systemConfig';
+import { assertAdmin } from '@/lib/permissions';
 
 export async function getMaintenanceModeAction() {
   try {
@@ -21,6 +22,8 @@ export async function getMaintenanceModeAction() {
 
 export async function setMaintenanceModeAction(enabled: boolean) {
   try {
+    // SECURITY: only an active administrator may switch maintenance mode.
+    await assertAdmin();
     const res = await saveSystemConfig({
       MAINTENANCE_MODE: enabled ? 'true' : 'false',
     });

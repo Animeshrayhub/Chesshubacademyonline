@@ -92,3 +92,22 @@ export async function assertAdminOrCoach(): Promise<UserSessionProfile> {
 
   return currentUser;
 }
+
+/**
+ * Non-throwing role check for server actions that return `{ success, error }`.
+ * Verifies the session (via getCurrentUser, which only trusts Supabase-verified
+ * tokens) and that the user is active and holds one of the allowed roles.
+ */
+export async function checkRole(
+  allowed: Array<'ADMIN' | 'COACH' | 'STUDENT'>
+): Promise<{ ok: true; user: UserSessionProfile } | { ok: false; status: 401 | 403; message: string }> {
+  const currentUser = await getCurrentUser();
+  if (!currentUser || !currentUser.isActive) {
+    return { ok: false, status: 401, message: 'Please log in to continue.' };
+  }
+  const role = (currentUser.role || '').toUpperCase() as 'ADMIN' | 'COACH' | 'STUDENT';
+  if (!allowed.includes(role)) {
+    return { ok: false, status: 403, message: 'You do not have permission for this action.' };
+  }
+  return { ok: true, user: currentUser };
+}

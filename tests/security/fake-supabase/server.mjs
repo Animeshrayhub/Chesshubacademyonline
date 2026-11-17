@@ -8,8 +8,7 @@
  * Usage: node server.mjs <port>
  */
 import http from 'node:http';
-import crypto from 'node:crypto';
-import { TEST_JWT_SECRET, USERS, PROFILES, signJwt, verifyJwt, makeSession } from './fixtures.mjs';
+import { TEST_JWT_SECRET, USERS, PROFILES, TABLES, verifyJwt, makeSession } from './fixtures.mjs';
 
 const port = Number(process.argv[2] || 54399);
 const profiles = PROFILES.map((p) => ({ ...p })); // mutable copy (inserts)
@@ -52,8 +51,14 @@ function filterRows(rows, searchParams) {
   let out = rows;
   for (const [key, value] of searchParams.entries()) {
     if (['select', 'limit', 'order', 'offset', 'on_conflict', 'columns'].includes(key)) continue;
-    const m = /^eq\.(.*)$/.exec(value);
-    if (m) out = out.filter((r) => String(r[key]) === decodeURIComponent(m[1]));
+    const eq = /^eq\.(.*)$/.exec(value);
+    if (eq) out = out.filter((r) => String(r[key]) === decodeURIComponent(eq[1]));
+    const inList = /^in\.\((.*)\)$/.exec(value);
+    if (inList) {
+      const vals = decodeURIComponent(inList[1]).split(',').map((v) => v.replace(/^"|"$/g, ''));
+      out = out.filter((r) => vals.includes(String(r[key])));
+    }
+    if (value === 'is.null') out = out.filter((r) => r[key] === null || r[key] === undefined);
   }
   return out;
 }
@@ -142,11 +147,22 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    if (TABLES[table] && (req.method === 'GET' || req.method === 'HEAD')) {
+      return respondRows(req, res, filterRows(TABLES[table], url.searchParams));
+    }
+
     // Any other table: empty reads, accepted writes (no persistence needed for auth tests).
     if (req.method === 'GET' || req.method === 'HEAD') return respondRows(req, res, []);
     const body = await readBody(req);
     const rows = Array.isArray(body) ? body : body ? [body] : [];
     return respondRows(req, res, rows);
+  }
+
+  // ---- Storage: signed URLs (service role only) ----
+  if (path.startsWith('/storage/v1/object/sign/') && req.method === 'POST') {
+    const auth = restAuth(req);
+    if (!auth.ok || auth.role !== 'service_role') return send(res, 403, { message: 'forbidden' });
+    return send(res, 200, { signedURL: `${path.replace('/storage/v1', '')}?token=fake` });
   }
 
   return send(res, 404, { message: `fake-supabase: no handler for ${req.method} ${path}` });
@@ -156,5 +172,3 @@ server.listen(port, '127.0.0.1', () => {
   console.log(`fake-supabase listening on http://127.0.0.1:${port}`);
 });
 
-// Keep crypto import referenced for clarity of intent (HS256 lives in fixtures).
-void crypto;

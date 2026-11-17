@@ -52,7 +52,7 @@ export async function updateSession(request: NextRequest) {
     env.SUPABASE_SERVICE_ROLE_KEY ||
     env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
-  const supabase = createClient(env.NEXT_PUBLIC_SUPABASE_URL, supabaseKey, {
+  let supabase = createClient(env.NEXT_PUBLIC_SUPABASE_URL, supabaseKey, {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
@@ -106,6 +106,15 @@ export async function updateSession(request: NextRequest) {
         user = refreshData.user;
         error = null;
         const session = refreshData.session;
+        accessToken = session.access_token;
+
+        // The client above still carries the expired token in its Authorization
+        // header; rebuild it so follow-up queries (e.g. the profile/role lookup in
+        // src/middleware.ts) run with the freshly verified session.
+        supabase = createClient(env.NEXT_PUBLIC_SUPABASE_URL, supabaseKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+          global: { headers: { ...headers, Authorization: `Bearer ${session.access_token}` } },
+        });
         const serializedCookie = JSON.stringify([
           session.access_token,
           session.refresh_token,

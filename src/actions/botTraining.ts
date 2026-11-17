@@ -587,6 +587,10 @@ export async function retryGameAnalysisAction(gameId: string) {
     if (!game || !game.pgn) {
       return { success: false, error: { message: 'Game record or PGN not found.' } };
     }
+    // SECURITY: only the game's owner (or staff) may re-run its analysis.
+    if (game.student_id !== user.id && user.role !== 'ADMIN' && user.role !== 'COACH') {
+      return { success: false, error: { message: 'Game record or PGN not found.' } };
+    }
 
     await admin.from('student_bot_games').update({ analysis_status: 'running' }).eq('id', gameId);
 

@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  IDS, ANON_KEY, SERVICE_ROLE_KEY, WRONG_SECRET, accessToken, signJwt, TEST_JWT_SECRET,
+  IDS, ANON_KEY, SERVICE_ROLE_KEY, WRONG_SECRET, accessToken, signJwt, TEST_JWT_SECRET, CLASS_ID,
 } from './fake-supabase/fixtures.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -45,8 +45,10 @@ const env = {
   NEXT_PUBLIC_SUPABASE_ANON_KEY: ANON_KEY,
   SUPABASE_SERVICE_ROLE_KEY: SERVICE_ROLE_KEY,
   NEXT_PUBLIC_SITE_URL: APP,
-  // Deliberately set: proves the production build ignores mock auth even if enabled.
-  NEXT_PUBLIC_MOCK_AUTH: 'true',
+  // Default: deliberately ON, to prove a production build ignores mock auth even if
+  // the variable is set by mistake. Pass --mock-auth=off to model production as it is
+  // configured today (variable unset).
+  ...(flags.includes('--mock-auth=off') ? {} : { NEXT_PUBLIC_MOCK_AUTH: 'true' }),
 };
 
 const procs = [];
@@ -157,6 +159,27 @@ async function main() {
   r = await get('/api/seed/capturing-pieces', cookieFor(validStudent)); check('Content seeder, student -> 403', r.status === 403, r.status);
   r = await get('/api/seed/capturing-pieces', cookieFor(forgedAdmin));  check('Content seeder, forged admin token -> 401', r.status === 401, r.status);
   r = await get('/api/seed/capturing-pieces', cookieFor(validAdmin));   check('Content seeder, valid admin -> allowed', r.status === 200, r.status);
+
+  // ---- Step B: API routes that used to have no auth / no role check ----
+  const otherStudent = accessToken(IDS.adminPrefixStudent); // a real student, not in the class
+  r = await get('/api/blog?status=draft');                          check('Blog API (drafts), no cookie -> 401', r.status === 401, r.status);
+  r = await get('/api/blog?status=draft', cookieFor(validStudent)); check('Blog API (drafts), student -> 403', r.status === 403, r.status);
+  r = await get('/api/blog?status=draft', cookieFor(forgedAdmin));  check('Blog API (drafts), forged admin token -> 401', r.status === 401, r.status);
+  r = await get('/api/blog?status=draft', cookieFor(validAdmin));   check('Blog API (drafts), admin -> 200', r.status === 200, r.status);
+
+  const cs = `/api/class-status/${CLASS_ID}`;
+  r = await get(cs);                              check('Class status (has join links), no cookie -> 401', r.status === 401, r.status);
+  r = await get(cs, cookieFor(otherStudent));     check('Class status, student NOT in class -> 403', r.status === 403, r.status);
+  r = await get(cs, cookieFor(validStudent));     check('Class status, enrolled student -> 200 with link', r.status === 200 && !!r.body?.zoomJoinUrl, r.status);
+  r = await get(cs, cookieFor(validCoach()));     check('Class status, assigned coach -> 200', r.status === 200, r.status);
+  r = await get(cs, cookieFor(validAdmin));       check('Class status, admin -> 200', r.status === 200, r.status);
+
+  const su = (b, p2) => `/api/signed-url?bucket=${b}&path=${encodeURIComponent(p2)}`;
+  r = await get(su('certificates', 'certs/student-one.pdf'));                          check('Signed URL, no cookie -> 401', r.status === 401, r.status);
+  r = await get(su('certificates', 'certs/student-one.pdf'), cookieFor(validStudent)); check('Signed URL, student OWN certificate -> redirect to file', r.status === 307, r.status);
+  r = await get(su('certificates', 'certs/someone-else.pdf'), cookieFor(validStudent));check("Signed URL, student OTHER student's certificate -> 403", r.status === 403, r.status);
+  r = await get(su('submissions', 'any/file.pdf'), cookieFor(validStudent));           check('Signed URL, student other bucket -> 403', r.status === 403, r.status);
+  r = await get(su('submissions', 'any/file.pdf'), cookieFor(validCoach()));           check('Signed URL, coach -> redirect to file', r.status === 307, r.status);
 
   // ---- report ----
   const passed = results.filter((x) => x.pass).length;

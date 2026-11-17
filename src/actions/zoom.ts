@@ -1,5 +1,7 @@
 'use server';
 
+import { checkRole } from '@/lib/permissions';
+
 import { revalidatePath } from 'next/cache';
 import * as zoomService from '@/lib/zoom';
 import { getCurrentUser } from '@/lib/supabase/auth';
@@ -9,6 +11,10 @@ import { createSupabaseAdmin } from '@/lib/supabase/admin';
  * Creates a Zoom meeting link and assigns it to a scheduled class.
  */
 export async function createZoomMeetingAction(classId: string) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false, error: { message: auth.message } };
+  }
   const result = await zoomService.createZoomMeeting(classId);
   if (result.success) {
     revalidatePath('/dashboard/admin/classes');
@@ -20,6 +26,10 @@ export async function createZoomMeetingAction(classId: string) {
  * Syncs a Zoom recording to Google Drive and updates the class status.
  */
 export async function syncClassRecordingToDriveAction(classId: string, durationSeconds?: number) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false, error: { message: auth.message } };
+  }
   const result = await zoomService.syncClassRecordingToDrive(classId, undefined, durationSeconds);
   if (result.success) {
     revalidatePath('/dashboard/admin/classes');

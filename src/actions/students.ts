@@ -1,5 +1,7 @@
 'use server';
 
+import { checkRole } from '@/lib/permissions';
+
 import { revalidatePath } from 'next/cache';
 import * as studentsService from '@/lib/students';
 
@@ -13,6 +15,10 @@ export async function updateStudentProfileAction(studentId: string, data: any) {
 }
 
 export async function transferStudentAction(studentId: string, newCoachId: string) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false, error: { message: auth.message } };
+  }
   const result = await studentsService.assignCoach(studentId, newCoachId);
   if (result.success) {
     revalidatePath('/dashboard/admin/students');
@@ -48,6 +54,11 @@ export async function buyCompanionGearAction(gearId: string, costXp: number) {
 
     const user = await getCurrentUser();
     if (!user) return { success: false, error: 'Unauthorized' };
+    // SECURITY: the price comes from the client, so at minimum it must be a positive
+    // whole number (0 or negative values would grant free gear or add XP).
+    if (!Number.isInteger(costXp) || costXp <= 0 || costXp > 100000) {
+      return { success: false, error: 'Invalid item price.' };
+    }
 
     const admin = createSupabaseAdmin();
     const { data: profile } = await admin

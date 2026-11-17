@@ -153,6 +153,12 @@ export async function createCoachingReminderNotification(params: {
   referenceId?: string;
 }): Promise<Result<boolean>> {
   try {
+    // SECURITY: this module is 'use server', so this export is a public endpoint.
+    // Only an administrator may create notifications for arbitrary users.
+    const caller = await getCurrentUser();
+    if (!caller || caller.role !== 'ADMIN' || !caller.isActive) {
+      return { success: false, error: new InternalServerError('Not permitted') };
+    }
     const admin = createSupabaseAdmin();
     const { userId, trigger, title, body, linkUrl, referenceId } = params;
 

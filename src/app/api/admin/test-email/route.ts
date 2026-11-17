@@ -1,3 +1,4 @@
+import { safeEqual } from '@/lib/security/safeCompare';
 import { NextRequest, NextResponse } from 'next/server';
 import { createSupabaseAdmin } from '@/lib/supabase/admin';
 import { dispatchResendEmail, verifyResendEmailDelivery } from '@/lib/email/bookingEmails';
@@ -33,10 +34,11 @@ function isAuthorized(req: NextRequest): boolean {
   const cronSecret = process.env.CRON_SECRET || '';
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 
-  if (cronSecret && (token === cronSecret || testKeyHeader === cronSecret)) {
+  // SECURITY: constant-time comparisons; empty secrets never match.
+  if (safeEqual(token, cronSecret) || safeEqual(testKeyHeader, cronSecret)) {
     return true;
   }
-  if (serviceRoleKey && (token === serviceRoleKey || testKeyHeader === serviceRoleKey)) {
+  if (safeEqual(token, serviceRoleKey) || safeEqual(testKeyHeader, serviceRoleKey)) {
     return true;
   }
 

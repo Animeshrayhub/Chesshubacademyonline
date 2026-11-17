@@ -1,5 +1,7 @@
 'use server';
 
+import { checkRole } from '@/lib/permissions';
+
 import {
   getCurriculumHierarchy,
   createProgram,
@@ -23,6 +25,10 @@ import {
 import type { TeachingPosition, CurriculumLesson } from '@/types/curriculum.types';
 
 export async function fetchCurriculumHierarchyAction(includeArchived = false) {
+  {
+    const auth = await checkRole(['ADMIN', 'COACH']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const programs = await getCurriculumHierarchy(includeArchived);
     return { success: true, data: programs };
@@ -32,6 +38,10 @@ export async function fetchCurriculumHierarchyAction(includeArchived = false) {
 }
 
 export async function createProgramAction(title: string, description?: string, targetLevel?: any) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const program = await createProgram({ title, description, targetLevel });
     return { success: true, data: program };
@@ -41,6 +51,10 @@ export async function createProgramAction(title: string, description?: string, t
 }
 
 export async function updateProgramAction(programId: string, data: any) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const program = await updateProgram(programId, data);
     return { success: true, data: program };
@@ -50,6 +64,10 @@ export async function updateProgramAction(programId: string, data: any) {
 }
 
 export async function createCourseAction(programId: string, title: string, description?: string) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const course = await createCourse(programId, { title, description });
     return { success: true, data: course };
@@ -59,6 +77,10 @@ export async function createCourseAction(programId: string, title: string, descr
 }
 
 export async function createChapterAction(courseId: string, title: string, description?: string) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const chapter = await createChapter(courseId, { title, description });
     return { success: true, data: chapter };
@@ -68,6 +90,10 @@ export async function createChapterAction(courseId: string, title: string, descr
 }
 
 export async function createLessonAction(chapterId: string, title: string, description?: string, options?: Partial<CurriculumLesson>) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const lesson = await createLesson(chapterId, { title, description, ...options });
     return { success: true, data: lesson };
@@ -77,6 +103,10 @@ export async function createLessonAction(chapterId: string, title: string, descr
 }
 
 export async function saveTeachingPositionAction(lessonId: string, positionData: Partial<TeachingPosition>) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const pos = await saveTeachingPosition(lessonId, positionData);
     return { success: true, data: pos };
@@ -90,6 +120,10 @@ export async function bulkImportPositionsAction(
   importType: 'pgn' | 'fen' | 'csv',
   importText: string
 ) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const positions = await bulkImportPositions(lessonId, importType, importText);
     return { success: true, count: positions.length, data: positions };
@@ -99,6 +133,10 @@ export async function bulkImportPositionsAction(
 }
 
 export async function duplicateLessonAction(lessonId: string) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const dup = await duplicateLesson(lessonId);
     return { success: true, data: dup };
@@ -108,6 +146,10 @@ export async function duplicateLessonAction(lessonId: string) {
 }
 
 export async function reorderPositionsAction(lessonId: string, positionIds: string[]) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const ok = await reorderTeachingPositions(lessonId, positionIds);
     return { success: ok };
@@ -120,6 +162,10 @@ export async function addLessonMediaAction(
   lessonId: string,
   mediaData: { type: 'pdf' | 'video' | 'image'; title: string; url: string; sizeBytes?: number }
 ) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const media = await addLessonMedia(lessonId, mediaData);
     return { success: true, data: media };
@@ -129,6 +175,10 @@ export async function addLessonMediaAction(
 }
 
 export async function deleteLessonMediaAction(mediaId: string) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const ok = await deleteLessonMedia(mediaId);
     return { success: ok };
@@ -138,6 +188,10 @@ export async function deleteLessonMediaAction(mediaId: string) {
 }
 
 export async function fetchTeachingTagsAction() {
+  {
+    const auth = await checkRole(['ADMIN', 'COACH']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const tags = await getTeachingTags();
     return { success: true, data: tags };
@@ -147,6 +201,10 @@ export async function fetchTeachingTagsAction() {
 }
 
 export async function createTeachingTagAction(name: string, color?: string) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const tag = await createTeachingTag(name, color);
     return { success: true, data: tag };
@@ -159,6 +217,10 @@ export async function archiveEntityAction(
   entityType: 'program' | 'course' | 'chapter' | 'lesson' | 'position',
   entityId: string
 ) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const ok = await archiveEntity(entityType, entityId);
     return { success: ok };
@@ -172,6 +234,10 @@ export async function saveVersionSnapshotAction(
   entityId: string,
   snapshot: any
 ) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const ver = await saveVersionSnapshot(entityType, entityId, snapshot);
     return { success: true, data: ver };
@@ -181,6 +247,10 @@ export async function saveVersionSnapshotAction(
 }
 
 export async function fetchVersionHistoryAction(entityId: string) {
+  {
+    const auth = await checkRole(['ADMIN', 'COACH']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const history = await getVersionHistory(entityId);
     return { success: true, data: history };
@@ -190,6 +260,10 @@ export async function fetchVersionHistoryAction(entityId: string) {
 }
 
 export async function clearAllFakeDataAction() {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   try {
     const ok = await clearAllFakeData();
     return { success: ok };

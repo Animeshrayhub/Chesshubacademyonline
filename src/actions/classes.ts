@@ -21,6 +21,31 @@ function serializeResult<T>(result: any) {
   return JSON.parse(JSON.stringify(result));
 }
 
+// ── SECURITY: class-level authorization ───────────────────────────────────────
+// Lifecycle, attendance and report actions may only be performed by an admin or by
+// the coach assigned to that class. The identity comes from getCurrentUser(), which
+// only trusts Supabase-verified sessions; nothing is taken from the client.
+async function requireClassStaff(classId: string) {
+  const { getCurrentUser } = await import('@/lib/supabase/auth');
+  const user = await getCurrentUser();
+  if (!user || !user.isActive) {
+    return { ok: false as const, response: { success: false, error: { message: 'Please log in to continue.' } } };
+  }
+  if (user.role === 'ADMIN') return { ok: true as const, user };
+  if (user.role === 'COACH' && typeof classId === 'string' && classId) {
+    const { createSupabaseAdmin } = await import('@/lib/supabase/admin');
+    const admin = createSupabaseAdmin();
+    const [{ data: cls }, { data: cp }] = await Promise.all([
+      admin.from('classes').select('coach_id').eq('id', classId).maybeSingle(),
+      admin.from('coach_profiles').select('id').eq('user_id', user.id).maybeSingle(),
+    ]);
+    if (cls && (cls.coach_id === user.id || (cp?.id && cls.coach_id === cp.id))) {
+      return { ok: true as const, user };
+    }
+  }
+  return { ok: false as const, response: { success: false, error: { message: 'You do not have permission to manage this class.' } } };
+}
+
 export async function createClassAction(data: classesService.CreateClassInput) {
   const result = await classesService.createClass(data);
   if (result.success) {
@@ -85,11 +110,19 @@ export async function getCoachClassesAction() {
 }
 
 export async function getClassStudentsAction(classId: string) {
+  {
+    const access = await requireClassStaff(classId);
+    if (!access.ok) return access.response;
+  }
   const result = await classesService.getClassStudents(classId);
   return serializeResult(result);
 }
 
 export async function endClassAction(id: string) {
+  {
+    const access = await requireClassStaff(id);
+    if (!access.ok) return access.response;
+  }
   try {
     const result = await classesService.setClassStatus(id, 'COMPLETED');
     if (result && result.success) {
@@ -299,6 +332,10 @@ export async function startClassAction(id: string) {
 
 
 export async function saveSessionNotesAction(classId: string, notes: string) {
+  {
+    const access = await requireClassStaff(classId);
+    if (!access.ok) return access.response;
+  }
   try {
     const result = await classesService.saveSessionNotes(classId, notes);
     if (result.success) {
@@ -315,16 +352,32 @@ export async function saveSessionNotesAction(classId: string, notes: string) {
 
 
 export async function getClassSummaryAction(classId: string) {
+  {
+    const access = await requireClassStaff(classId);
+    if (!access.ok) return access.response;
+  }
   const result = await classesService.getClassSummary(classId);
   return serializeResult(result);
 }
 
 export async function recordStudentClassJoinAction(classId: string, studentUserId: string) {
+  // SECURITY: a student may only record their own join; staff of the class may record any.
+  const { getCurrentUser } = await import('@/lib/supabase/auth');
+  const me = await getCurrentUser();
+  if (!me) return { success: false, error: { message: 'Please log in to continue.' } };
+  if (me.id !== studentUserId) {
+    const access = await requireClassStaff(classId);
+    if (!access.ok) return access.response;
+  }
   const result = await classesService.recordStudentClassJoin(classId, studentUserId);
   return serializeResult(result);
 }
 
 export async function updateStudentAttendanceAction(classId: string, studentProfileId: string, attended: boolean) {
+  {
+    const access = await requireClassStaff(classId);
+    if (!access.ok) return access.response;
+  }
   const result = await classesService.updateStudentAttendance(classId, studentProfileId, attended);
   if (result.success) {
     revalidatePath('/dashboard/coach/classes');
@@ -338,6 +391,10 @@ export async function submitClassEndReportAction(data: {
   sessionNotes: string;
   attendance: { studentProfileId?: string; studentEmail?: string; attended: boolean }[];
 }) {
+  {
+    const access = await requireClassStaff(data?.classId);
+    if (!access.ok) return access.response;
+  }
   try {
     if (data.sessionNotes) {
       try {
@@ -381,6 +438,10 @@ export async function saveLiveClassRecordingAction(
   recordingUrl?: string,
   durationSeconds?: number
 ) {
+  {
+    const access = await requireClassStaff(classId);
+    if (!access.ok) return access.response;
+  }
   try {
     const result = await classesService.saveLiveClassRecording(classId, recordingUrl, durationSeconds);
     if (result && result.success) {
@@ -399,6 +460,10 @@ export async function saveLiveClassRecordingAction(
 }
 
 export async function completeClassSessionAction(input: classesService.CompleteClassSessionInput) {
+  {
+    const access = await requireClassStaff((input as any)?.classId);
+    if (!access.ok) return access.response;
+  }
   try {
     const result = await classesService.completeClassSession(input);
     if (result && result.success) {
@@ -418,13 +483,25 @@ export async function completeClassSessionAction(input: classesService.CompleteC
   }
 }
 
-export async function getOrCreateActiveLiveSessionAction(classId: string, userId: string, role: string) {
-  const result = await classesService.getOrCreateActiveLiveSession(classId, userId, role);
+export async function getOrCreateActiveLiveSessionAction(classId: string, _userId: string, _role: string) {
+  // SECURITY: identity and role come from the verified session, never from arguments.
+  const { getCurrentUser } = await import('@/lib/supabase/auth');
+  const me = await getCurrentUser();
+  if (!me) return { success: false, error: { message: 'Please log in to continue.' } };
+  if (me.role !== 'STUDENT') {
+    const access = await requireClassStaff(classId);
+    if (!access.ok) return access.response;
+  }
+  const result = await classesService.getOrCreateActiveLiveSession(classId, me.id, me.role.toLowerCase());
   return serializeResult(result);
 }
 
-export async function updateParticipantHeartbeatAction(sessionId: string, userId: string, role: string, isOnline: boolean = true) {
-  const result = await classesService.updateParticipantHeartbeat(sessionId, userId, role, isOnline);
+export async function updateParticipantHeartbeatAction(sessionId: string, _userId: string, _role: string, isOnline: boolean = true) {
+  // SECURITY: a user can only report their own presence.
+  const { getCurrentUser } = await import('@/lib/supabase/auth');
+  const me = await getCurrentUser();
+  if (!me) return { success: false, error: { message: 'Please log in to continue.' } };
+  const result = await classesService.updateParticipantHeartbeat(sessionId, me.id, me.role.toLowerCase(), isOnline);
   return serializeResult(result);
 }
 

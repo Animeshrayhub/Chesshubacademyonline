@@ -1,5 +1,7 @@
 'use server';
 
+import { checkRole } from '@/lib/permissions';
+
 import { revalidatePath } from 'next/cache';
 import {
   getPuzzleBank,
@@ -14,6 +16,10 @@ import {
 } from '@/lib/puzzles/puzzleBankService';
 
 export async function getPuzzleBankAction(filters?: PuzzleBankFilter) {
+  {
+    const auth = await checkRole(['ADMIN', 'COACH']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   const result = await getPuzzleBank(filters);
   if (!result.success) {
     return { success: false, error: result.error?.message || 'Failed to fetch puzzle bank' };
@@ -26,6 +32,10 @@ export async function getPuzzleBankAction(filters?: PuzzleBankFilter) {
 }
 
 export async function createPuzzleAction(input: CreatePuzzleBankInput) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   const result = await createPuzzleBankEntry(input);
   if (result.success) {
     revalidatePath('/dashboard/admin/puzzles');
@@ -40,6 +50,10 @@ export async function createPuzzleAction(input: CreatePuzzleBankInput) {
 }
 
 export async function updatePuzzleAction(id: string, input: UpdatePuzzleBankInput) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   const result = await updatePuzzleBankEntry(id, input);
   if (result.success) {
     revalidatePath('/dashboard/admin/puzzles');
@@ -54,6 +68,10 @@ export async function updatePuzzleAction(id: string, input: UpdatePuzzleBankInpu
 }
 
 export async function bulkImportPuzzlesAction(puzzles: CreatePuzzleBankInput[]) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   const result = await bulkImportPuzzleBankEntries(puzzles);
   if (result.success) {
     revalidatePath('/dashboard/admin/puzzles');
@@ -68,6 +86,10 @@ export async function bulkImportPuzzlesAction(puzzles: CreatePuzzleBankInput[]) 
 }
 
 export async function deletePuzzleAction(id: string) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   const result = await deletePuzzleBankEntry(id);
   if (result.success) {
     revalidatePath('/dashboard/admin/puzzles');
@@ -135,6 +157,10 @@ export async function saveSpeedRunScoreAction(score: number) {
 }
 
 export async function clearAllPuzzlesAction() {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false as const, error: auth.message };
+  }
   const ok = await clearAllPuzzleBankEntries();
   if (ok) {
     revalidatePath('/dashboard/admin/puzzles');

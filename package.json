@@ -16,7 +16,9 @@
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",
     "test:e2e:headed": "playwright test --headed",
-    "test:e2e:report": "playwright show-report playwright/reports/html"
+    "test:e2e:report": "playwright show-report playwright/reports/html",
+    "test:unit": "vitest run",
+    "test:security": "node tests/security/run-auth-integration.mjs"
   },
   "keywords": [],
   "author": "",
@@ -41,6 +43,7 @@
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.12.1",
+    "@electric-sql/pglite": "0.3.7",
     "@mongodb-js/zstd": "^7.0.0",
     "@playwright/test": "^1.62.1",
     "@types/node": "^26.1.1",
@@ -52,6 +55,7 @@
     "eslint-config-next": "^14.2.35",
     "postcss": "^8.5.16",
     "tailwindcss": "^3.4.19",
-    "typescript": "^6.0.3"
+    "typescript": "^6.0.3",
+    "vitest": "3.2.4"
   }
 }

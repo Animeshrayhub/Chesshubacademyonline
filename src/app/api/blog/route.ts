@@ -1,7 +1,17 @@
 import { NextResponse } from 'next/server';
 import { saveBlogPost, getAdminBlogPosts, deleteBlogPost } from '@/lib/blog/service';
+import { checkRole } from '@/lib/permissions';
+
+// SECURITY: this API lists drafts and creates, edits and deletes posts with
+// service-role access. Only active administrators may use it.
+async function requireAdmin() {
+  const auth = await checkRole(['ADMIN']);
+  return auth.ok ? null : NextResponse.json({ success: false, error: auth.message }, { status: auth.status });
+}
 
 export async function GET(request: Request) {
+  const denied = await requireAdmin();
+  if (denied) return denied;
   const { searchParams } = new URL(request.url);
   const status = searchParams.get('status') as 'published' | 'draft' | undefined;
   const posts = await getAdminBlogPosts(status || undefined);
@@ -9,6 +19,8 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  const denied = await requireAdmin();
+  if (denied) return denied;
   try {
     const body = await request.json();
     const { title, category, readingTimeMinutes, excerpt, content, imageUrl, status, id } = body;
@@ -41,6 +53,8 @@ export async function POST(request: Request) {
 }
 
 export async function DELETE(request: Request) {
+  const denied = await requireAdmin();
+  if (denied) return denied;
   try {
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');

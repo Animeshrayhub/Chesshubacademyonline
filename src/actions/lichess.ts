@@ -1,5 +1,7 @@
 'use server';
 
+import { checkRole } from '@/lib/permissions';
+
 import { getCurrentUser } from '@/lib/supabase/auth';
 import { createSupabaseAdmin } from '@/lib/supabase/admin';
 import { fetchLichessDailyPuzzle, fetchLichessPuzzleById } from '@/lib/puzzles/lichess';
@@ -80,6 +82,12 @@ export async function importLichessGamesAction(username: string) {
  */
 export async function syncStudentLichessAction(studentId: string, username: string) {
   try {
+    // SECURITY: admins may sync any account; everyone else only their own.
+    const auth = await checkRole(['ADMIN', 'COACH', 'STUDENT']);
+    if (!auth.ok) return { success: false, error: { message: auth.message } };
+    if (auth.user.role !== 'ADMIN' && auth.user.id !== studentId) {
+      return { success: false, error: { message: 'You can only update your own Lichess link.' } };
+    }
     const lichessProfile = await fetchLichessUserProfile(username);
     if (!lichessProfile) {
       return { success: false, error: { message: `Could not fetch Lichess user "@${username}".` } };

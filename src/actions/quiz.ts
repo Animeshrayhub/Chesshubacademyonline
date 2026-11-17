@@ -1,5 +1,7 @@
 'use server';
 
+import { checkRole } from '@/lib/permissions';
+
 import { createSupabaseAdmin } from '@/lib/supabase/admin';
 import { getCurrentUser } from '@/lib/supabase/auth';
 
@@ -46,6 +48,10 @@ export async function fetchQuizQuestionsAction(limit = 50): Promise<{
   totalAvailable?: number;
   error?: { message: string };
 }> {
+  {
+    const auth = await checkRole(['ADMIN', 'COACH']);
+    if (!auth.ok) return { success: false, error: { message: auth.message } };
+  }
   try {
     const admin = createSupabaseAdmin();
     const { data, error, count } = await admin
@@ -119,6 +125,14 @@ export async function saveQuizAnswerAction(payload: QuizAnswerPayload): Promise<
   success: boolean;
   error?: { message: string };
 }> {
+  {
+    // SECURITY: students may only submit their own answers.
+    const auth = await checkRole(['ADMIN', 'COACH', 'STUDENT']);
+    if (!auth.ok) return { success: false, error: { message: auth.message } };
+    if (auth.user.role === 'STUDENT' && payload.studentId !== auth.user.id) {
+      return { success: false, error: { message: 'You can only submit your own answers.' } };
+    }
+  }
   try {
     const admin = createSupabaseAdmin();
     const { error } = await admin.from('quiz_answers').insert({
@@ -145,6 +159,10 @@ export async function endQuizSessionAction(quizSessionId: string): Promise<{
   success: boolean;
   error?: { message: string };
 }> {
+  {
+    const auth = await checkRole(['ADMIN', 'COACH']);
+    if (!auth.ok) return { success: false, error: { message: auth.message } };
+  }
   try {
     const admin = createSupabaseAdmin();
     const { error } = await admin
@@ -167,6 +185,10 @@ export async function saveQuizResultsAction(payload: QuizResultPayload): Promise
   success: boolean;
   error?: { message: string };
 }> {
+  {
+    const auth = await checkRole(['ADMIN', 'COACH']);
+    if (!auth.ok) return { success: false, error: { message: auth.message } };
+  }
   try {
     const admin = createSupabaseAdmin();
 

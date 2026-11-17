@@ -1,3 +1,4 @@
+import { safeEqual } from '@/lib/security/safeCompare';
 import { NextRequest, NextResponse } from 'next/server';
 import { createSupabaseAdmin } from '@/lib/supabase/admin';
 import { sendSessionReminderEmail } from '@/lib/email/bookingEmails';
@@ -23,9 +24,12 @@ async function handleReminders(req: NextRequest) {
   const authHeader = req.headers.get('authorization');
   const cronSecret = process.env.CRON_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY;
 
+  // SECURITY: constant-time comparison. (Recommended follow-up: set CRON_SECRET and
+  // stop accepting the service-role key and the ?key= query parameter.)
+  const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : '';
   const isAuthorized =
-    Boolean(cronSecret && authHeader && authHeader === `Bearer ${cronSecret}`) ||
-    Boolean(cronSecret && req.nextUrl.searchParams.get('key') === cronSecret);
+    safeEqual(bearer, cronSecret) ||
+    safeEqual(req.nextUrl.searchParams.get('key'), cronSecret);
 
   if (!isAuthorized) {
     return NextResponse.json({ error: 'Unauthorized: Invalid cron authorization token.' }, { status: 401 });

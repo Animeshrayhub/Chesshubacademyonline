@@ -1,5 +1,7 @@
 'use server';
 
+import { checkRole } from '@/lib/permissions';
+
 import { revalidatePath } from 'next/cache';
 import * as coachesService from '@/lib/coaches';
 import * as studentsService from '@/lib/students';
@@ -14,6 +16,10 @@ export async function updateCoachProfileAction(coachId: string, data: any) {
 }
 
 export async function assignCoachAction(studentId: string, coachId: string) {
+  {
+    const auth = await checkRole(['ADMIN']);
+    if (!auth.ok) return { success: false, error: { message: auth.message } };
+  }
   const result = await studentsService.assignCoach(studentId, coachId);
   if (result.success) {
     revalidatePath('/dashboard/admin/students');

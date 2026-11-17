@@ -39,6 +39,19 @@ import {
 import { checkProcessedMutation, recordProcessedMutation } from '@/lib/classroom-v2/idempotency';
 
 /**
+ * SECURITY: is the caller the class's coach, an enrolled student, or an admin?
+ * Mirrors the authorization in src/app/classroom/[classId]/page.tsx.
+ */
+async function isClassMember(
+  _admin: ReturnType<typeof createSupabaseAdmin>,
+  classId: string,
+  auth: { userId: string; userRole: UserRole }
+): Promise<boolean> {
+  const { isUserClassMember } = await import('@/lib/classes/membership');
+  return isUserClassMember(auth.userId, auth.userRole.toUpperCase() as 'ADMIN' | 'COACH' | 'STUDENT', classId);
+}
+
+/**
  * Helper to resolve authenticated user and sanitized role.
  */
 async function getAuthContext(): Promise<{ userId: string; userRole: UserRole } | null> {
@@ -453,13 +466,15 @@ export async function endClassroomSessionAction(
   recordingUrl?: string,
   homeworkChapterId?: string
 ) {
+  // SECURITY: authenticate before consulting the idempotency cache, so a known
+  // mutation id can never return a cached result to an unauthenticated caller.
+  const auth = await getAuthContext();
+  if (!auth) return { success: false, error: 'Unauthorized' };
+
   if (mutationId) {
     const cached = await checkProcessedMutation(mutationId);
     if (cached) return cached;
   }
-
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
 
   const res = await endClassroomSession(
     classId,
@@ -483,6 +498,10 @@ export async function getClassroomChatHistoryAction(classId: string) {
   if (!auth) return { success: false, error: 'Unauthorized' };
   try {
     const admin = createSupabaseAdmin();
+    // SECURITY: only the class's coach, enrolled students and admins may read its chat.
+    if (!(await isClassMember(admin, classId, auth))) {
+      return { success: false, error: 'Unauthorized' };
+    }
     const { data, error } = await admin
       .from('classroom_chat')
       .select('*')
@@ -492,7 +511,18 @@ export async function getClassroomChatHistoryAction(classId: string) {
 
     if (error) throw error;
 
-    const messages = (data || []).map((row: any) => ({
+    // SECURITY: students only see private messages they sent or received.
+    const visibleRows = (data || []).filter((row: any) => {
+      if (auth.userRole !== 'student') return true;
+      const text = String(row.message || '');
+      const m = /^\[PRIVATE:([^\]]+)\]/.exec(text);
+      const isPrivate = !!m || row.is_private === true;
+      if (!isPrivate) return true;
+      const recipient = m ? m[1] : row.recipient_id;
+      return row.sender_id === auth.userId || recipient === auth.userId;
+    });
+
+    const messages = visibleRows.map((row: any) => ({
       id: row.id,
       senderId: row.sender_id,
       senderName: row.sender_name || 'Participant',

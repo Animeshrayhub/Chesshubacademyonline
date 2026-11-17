@@ -1,5 +1,7 @@
 'use server';
 
+import { checkRole } from '@/lib/permissions';
+
 import { createSupabaseAdmin } from '@/lib/supabase/admin';
 
 export interface AiHintResult {
@@ -12,6 +14,9 @@ export interface AiHintResult {
 
 export async function requestAiHintAction(fen: string, bestMove: string, title?: string): Promise<AiHintResult> {
   try {
+    // SECURITY: hints spend the academy's AI provider key; require a logged-in user.
+    const auth = await checkRole(['ADMIN', 'COACH', 'STUDENT']);
+    if (!auth.ok) return { success: false, error: auth.message };
     if (!fen || !bestMove) {
       return { success: false, error: 'Missing position parameters.' };
     }

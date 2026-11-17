@@ -1,5 +1,9 @@
 import { NextResponse } from 'next/server';
 import { createSupabaseAdmin } from '@/lib/supabase/admin';
+import { getCurrentUser } from '@/lib/supabase/auth';
+import { isUserClassMember } from '@/lib/classes/membership';
+
+export const dynamic = 'force-dynamic';
 
 /**
  * GET /api/class-status/[classId]
@@ -14,6 +18,16 @@ export async function GET(
   { params }: { params: { classId: string } }
 ) {
   try {
+    // SECURITY: this response contains meeting join links, so only the class's coach,
+    // its enrolled students and admins may read it.
+    const user = await getCurrentUser();
+    if (!user) {
+      return NextResponse.json({ status: 'UNAUTHORIZED', isLive: false }, { status: 401 });
+    }
+    if (!(await isUserClassMember(user.id, user.role, params.classId))) {
+      return NextResponse.json({ status: 'FORBIDDEN', isLive: false }, { status: 403 });
+    }
+
     const admin = createSupabaseAdmin();
     const { data: cls, error } = await admin
       .from('classes')
