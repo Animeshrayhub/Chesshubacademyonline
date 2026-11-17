@@ -53,9 +53,9 @@ export async function linkLichessAccountAction(username: string) {
       success: true,
       data: {
         profile: lichessProfile,
-        blitzRating: lichessProfile.perfs?.blitz?.rating,
-        rapidRating: lichessProfile.perfs?.rapid?.rating,
-        puzzleRating: lichessProfile.perfs?.puzzle?.rating,
+        blitzRating: lichessProfile.ratings?.blitz ?? (lichessProfile as any).perfs?.blitz?.rating,
+        rapidRating: lichessProfile.ratings?.rapid ?? (lichessProfile as any).perfs?.rapid?.rating,
+        puzzleRating: lichessProfile.ratings?.puzzle ?? (lichessProfile as any).perfs?.puzzle?.rating,
       },
     };
   } catch (err: any) {
@@ -95,9 +95,9 @@ export async function syncStudentLichessAction(studentId: string, username: stri
       success: true,
       data: {
         profile: lichessProfile,
-        blitzRating: lichessProfile.perfs?.blitz?.rating,
-        rapidRating: lichessProfile.perfs?.rapid?.rating,
-        puzzleRating: lichessProfile.perfs?.puzzle?.rating,
+        blitzRating: lichessProfile.ratings?.blitz ?? (lichessProfile as any).perfs?.blitz?.rating,
+        rapidRating: lichessProfile.ratings?.rapid ?? (lichessProfile as any).perfs?.rapid?.rating,
+        puzzleRating: lichessProfile.ratings?.puzzle ?? (lichessProfile as any).perfs?.puzzle?.rating,
       },
     };
   } catch (err: any) {

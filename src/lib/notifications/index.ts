@@ -131,3 +131,67 @@ export async function markAllNotificationsRead(): Promise<Result<void>> {
     };
   }
 }
+
+export type CoachingReminderTrigger =
+  | 'SESSION_LOW_3'
+  | 'SESSION_LOW_1'
+  | 'SESSION_EXHAUSTED'
+  | 'PAYMENT_PENDING'
+  | 'PAYMENT_SUCCESS'
+  | 'PACKAGE_ACTIVATED'
+  | 'UPCOMING_CLASS';
+
+/**
+ * Creates an in-app coaching notification with idempotency to prevent duplicate reminders.
+ */
+export async function createCoachingReminderNotification(params: {
+  userId: string;
+  trigger: CoachingReminderTrigger;
+  title: string;
+  body: string;
+  linkUrl?: string;
+  referenceId?: string;
+}): Promise<Result<boolean>> {
+  try {
+    const admin = createSupabaseAdmin();
+    const { userId, trigger, title, body, linkUrl, referenceId } = params;
+
+    // Check if notification for this trigger & reference was already sent recently (within 7 days)
+    if (referenceId) {
+      const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+      const { data: existing } = await admin
+        .from('notifications')
+        .select('id')
+        .eq('user_id', userId)
+        .eq('type', trigger)
+        .gte('created_at', sevenDaysAgo)
+        .maybeSingle();
+
+      if (existing) {
+        return { success: true, data: false }; // Prevent duplicate
+      }
+    }
+
+    const { error } = await admin.from('notifications').insert({
+      user_id: userId,
+      type: trigger,
+      title,
+      body,
+      link_url: linkUrl || '/dashboard/student/games',
+      is_read: false,
+      created_at: new Date().toISOString(),
+    });
+
+    if (error) {
+      return { success: false, error: new DatabaseError('Failed to create notification', error) };
+    }
+
+    return { success: true, data: true };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: new InternalServerError(err instanceof Error ? err.message : 'Unknown error'),
+    };
+  }
+}
+

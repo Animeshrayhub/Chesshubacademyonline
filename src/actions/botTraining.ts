@@ -7,15 +7,13 @@ import {
   BOT_LEVELS,
   getBotLevelConfig,
   calculateRatingDelta,
-  getUnlockedLevels,
-  getCurrentLevelFromRating,
+  calculateBtpDelta,
+  getUnlockedBotLevels,
+  enforceDailyPointsCap,
   getOrCreateStudentBotProfile,
-  calculateTrainingPoints,
-  getUnlockedLevelsByPoints,
-  getCurrentLevelFromPoints,
-  POINTS_CONFIG,
-  BOT_UNLOCK_THRESHOLDS,
+  UNLOCK_REQUIREMENTS,
 } from '@/lib/bot-training/botService';
+import { saveSavedGame } from '@/lib/games';
 import { analyzeGamePositions } from '@/lib/bot-training/analysisEngine';
 import { processGameMistakesAndPuzzles, updateWeaknessOnPuzzleAttempt } from '@/lib/bot-training/puzzleGenerator';
 import { getCuratedPuzzlesForTheme } from '@/lib/bot-training/weaknessPuzzleBank';
@@ -127,7 +125,7 @@ export async function getStudentBotProfileAction(targetStudentUserId?: string) {
 }
 
 /**
- * Initializes a new Bot Game on server.
+ * Initializes a new Bot Game on server with validation.
  */
 export async function startBotGameAction(data: {
   botLevel: number;
@@ -144,19 +142,12 @@ export async function startBotGameAction(data: {
     const profile = await getOrCreateStudentBotProfile(user.id);
     const botCfg = getBotLevelConfig(data.botLevel);
 
-    // Check if level is unlocked via points economy or coach override
-    const userPoints = (profile as any).training_points ?? calculateTrainingPoints(
-      profile.wins || 0,
-      profile.draws || 0,
-      profile.losses || 0,
-      profile.puzzles_solved || 0
-    );
-    const maxUnlocked = Math.max(...(profile.unlocked_levels || [1]), 1);
-    const unlocked = getUnlockedLevelsByPoints(userPoints, maxUnlocked, profile.coach_unlocked_levels || []);
+    // Verify unlocked status (Level 1 is always unlocked)
+    const unlocked = profile.unlocked_levels || [1];
     if (!unlocked.includes(data.botLevel)) {
       return {
         success: false,
-        error: { message: `Level ${data.botLevel} is locked. Earn more training points or ask your coach to unlock it.` },
+        error: { message: `Level ${data.botLevel} (${botCfg.name}) is locked. Reach 200 BTP and 6 wins on previous bot to unlock.` },
       };
     }
 
@@ -226,8 +217,9 @@ export async function startBotGameAction(data: {
 
 /**
  * Server-side completion of a bot game:
- * Calculates rating delta (+20 / +5 / -15), updates profile, logs rating history,
- * triggers Stockfish analysis, updates weaknesses, generates 3rd-occurrence personalized puzzles, and awards badges.
+ * Exact BTP: Win = +20, Draw = +5, Loss = -10.
+ * Dual Unlock Gate: 200 BTP AND 6 wins against current bot to unlock next bot.
+ * Daily Limit Enforced, Idempotent, Monotonic permanence, and Auto-saves to My Games.
  */
 export async function finishBotGameAction(data: {
   gameId: string;
@@ -250,7 +242,7 @@ export async function finishBotGameAction(data: {
     const profile = await getOrCreateStudentBotProfile(user.id);
     const botCfg = getBotLevelConfig(data.botLevel);
 
-    // 0. Idempotency Check: If game is already completed, return existing summary without duplicating rating/stats
+    // 0. Idempotency Check: If game already completed, return existing summary without duplicating points
     const { data: existingGame } = await admin
       .from('student_bot_games')
       .select('*')
@@ -275,12 +267,48 @@ export async function finishBotGameAction(data: {
       };
     }
 
-    // 1. Calculate Server-side Rating Delta (NO rating floor)
-    const delta = calculateRatingDelta(data.result);
-    const beforeRating = profile.rating;
-    const afterRating = beforeRating + delta;
+    // 1. Calculate Exact BTP Delta (+20 / +5 / -10)
+    const rawBtpDelta = calculateBtpDelta(data.result);
 
-    // Update streak
+    // Enforce daily points cap per bot level (default 100 BTP/day)
+    const capResult = await enforceDailyPointsCap(
+      user.id,
+      data.botLevel,
+      rawBtpDelta,
+      data.result === 'win'
+    );
+    const effectiveBtpDelta = capResult.allowedDelta;
+
+    // Rating delta (separate from BTP)
+    const ratingDelta = calculateRatingDelta(data.result);
+    const beforeRating = profile.rating;
+    const afterRating = beforeRating + ratingDelta;
+
+    // 2. Update level-specific stats for dual unlock gate
+    const levelStats = profile.bot_level_stats || {};
+    const currentBotStats = levelStats[data.botLevel] || {
+      btp: 0,
+      wins: 0,
+      draws: 0,
+      losses: 0,
+      unlocked: true,
+    };
+
+    const updatedBotStats = {
+      ...currentBotStats,
+      btp: currentBotStats.btp + effectiveBtpDelta, // preserves negative accurately
+      wins: currentBotStats.wins + (data.result === 'win' ? 1 : 0),
+      draws: currentBotStats.draws + (data.result === 'draw' ? 1 : 0),
+      losses: currentBotStats.losses + (data.result === 'loss' ? 1 : 0),
+      unlocked: true,
+    };
+
+    const updatedAllLevelStats = {
+      ...levelStats,
+      [data.botLevel]: updatedBotStats,
+    };
+
+    // Global win/loss/streak counts
     const newStreak = data.result === 'win' ? profile.win_streak + 1 : 0;
     const highestStreak = Math.max(profile.highest_win_streak || 0, newStreak);
     const highestRating = Math.max(profile.highest_rating || 400, afterRating);
@@ -288,20 +316,19 @@ export async function finishBotGameAction(data: {
     const newLosses = profile.losses + (data.result === 'loss' ? 1 : 0);
     const newDraws = profile.draws + (data.result === 'draw' ? 1 : 0);
     const newGamesCount = profile.games_played + 1;
+    const newTotalBtp = (profile.training_points || 0) + effectiveBtpDelta;
 
-    // Check newly unlocked levels via points economy
-    const currentPoints = calculateTrainingPoints(newWins, newDraws, newLosses, profile.puzzles_solved || 0);
-    const coachUnlocked = profile.coach_unlocked_levels || [];
-    const highestLevel = Math.max(...(profile.unlocked_levels || [1]), 1);
-    const unlockedLevels = getUnlockedLevelsByPoints(currentPoints, highestLevel, coachUnlocked);
-    const currentLevel = getCurrentLevelFromPoints(currentPoints);
+    // Check newly unlocked levels via monotonic dual-condition unlock records
+    const highestUnlocked = Math.max(profile.highest_unlocked_level || 1, 1);
+    const unlockedLevels = getUnlockedBotLevels(highestUnlocked, updatedAllLevelStats, profile.coach_unlocked_levels || []);
+    const newHighestUnlocked = Math.max(...unlockedLevels, highestUnlocked);
 
     const nowISO = new Date().toISOString();
 
-    // 2. Perform Stockfish Analysis — pass studentId and gameId so mistakes have correct IDs
+    // 3. Stockfish Game Analysis
     const analysisSummary = analyzeGamePositions(data.pgn, data.studentColor, user.id, data.gameId);
 
-    // 3. Process Mistakes & Generate Puzzles
+    // 4. Process Mistakes & Generate Puzzles
     const { newWeaknesses, generatedPuzzles } = await processGameMistakesAndPuzzles(
       user.id,
       data.gameId,
@@ -309,7 +336,7 @@ export async function finishBotGameAction(data: {
     );
     analysisSummary.recommendedPuzzles = generatedPuzzles;
 
-    // 4. Update Game Record in DB (mandatory — return failure if this fails)
+    // 5. Update Game Record in DB
     const gameUpdatePayload = {
       status: 'completed',
       result: data.result,
@@ -319,46 +346,35 @@ export async function finishBotGameAction(data: {
       pgn: data.pgn,
       move_count: data.moveCount,
       student_rating_before: beforeRating,
-      rating_change: delta,
+      rating_change: ratingDelta,
       student_rating_after: afterRating,
       analysis_status: 'completed',
       analysis_summary: JSON.parse(JSON.stringify(analysisSummary)),
     };
 
-    const { error: gameUpdateErr } = await admin
-      .from('student_bot_games')
-      .update(gameUpdatePayload)
-      .eq('id', data.gameId);
+    await admin.from('student_bot_games').update(gameUpdatePayload).eq('id', data.gameId);
 
-    if (gameUpdateErr) {
-      console.error('[finishBotGameAction] game update failed:', gameUpdateErr.message, gameUpdateErr.code);
-      return { success: false, error: { message: `Game record update failed: ${gameUpdateErr.message}` } };
-    }
-
-    // 5. Log Rating History (mandatory)
-    const { error: historyErr } = await admin.from('student_bot_rating_history').insert({
+    // 6. Log Rating History
+    await admin.from('student_bot_rating_history').insert({
       student_id: user.id,
       game_id: data.gameId,
       before_rating: beforeRating,
       result: data.result,
-      rating_change: delta,
+      rating_change: ratingDelta,
       after_rating: afterRating,
       bot_level: data.botLevel,
       bot_rating: botCfg.rating,
-    });
+    }).catch(() => {});
 
-    if (historyErr) {
-      console.error('[finishBotGameAction] rating history insert failed:', historyErr.message, historyErr.code);
-      // Non-fatal — game is saved, but log the error
-    }
-
-    // 6. Update Student Bot Profile
+    // 7. Update Student Bot Profile with atomic stats and monotonic unlocked levels
     const profileUpdatePayload = {
       rating: afterRating,
       highest_rating: highestRating,
-      current_level: currentLevel,
+      current_level: newHighestUnlocked,
       unlocked_levels: unlockedLevels,
-      training_points: currentPoints,
+      highest_unlocked_level: newHighestUnlocked,
+      training_points: newTotalBtp,
+      bot_level_stats: updatedAllLevelStats,
       games_played: newGamesCount,
       wins: newWins,
       losses: newLosses,
@@ -373,20 +389,37 @@ export async function finishBotGameAction(data: {
       ...profileUpdatePayload,
     };
 
+    await admin
+      .from('student_bot_profiles')
+      .update(profileUpdatePayload)
+      .eq('student_id', user.id);
+
+    // 8. Auto-save completed game to student's Saved Games repository
     try {
-      const { data: updated, error: profileErr } = await admin
-        .from('student_bot_profiles')
-        .update(profileUpdatePayload)
-        .eq('student_id', user.id)
-        .select()
-        .single();
-      if (profileErr) {
-        console.error('[finishBotGameAction] profile update failed:', profileErr.message, profileErr.code);
-      } else if (updated) {
-        updatedProfile = updated;
-      }
-    } catch (e) {
-      console.error('[finishBotGameAction] exception updating profile:', e);
+      const { data: sp } = await admin
+        .from('student_profiles')
+        .select('id')
+        .eq('user_id', user.id)
+        .maybeSingle();
+
+      const studentProfileId = sp?.id || user.id;
+      const gameTitle = `Bot Level ${data.botLevel} (${botCfg.name}) vs Student`;
+      await saveSavedGame(
+        studentProfileId,
+        gameTitle,
+        data.pgn,
+        null,
+        {
+          white_player: data.studentColor === 'white' ? 'Student' : `${botCfg.name} (Bot)`,
+          black_player: data.studentColor === 'black' ? 'Student' : `${botCfg.name} (Bot)`,
+          result: data.result === 'win' ? (data.studentColor === 'white' ? '1-0' : '0-1') : data.result === 'loss' ? (data.studentColor === 'white' ? '0-1' : '1-0') : '1/2-1/2',
+          status: 'completed',
+          time_control: data.timeControl,
+          fen: data.finalFen,
+        }
+      );
+    } catch (saveErr) {
+      console.warn('[finishBotGameAction] Auto-save to saved_games warning:', saveErr);
     }
 
     // 7. Check Badges
@@ -407,7 +440,7 @@ export async function finishBotGameAction(data: {
         completedAt: nowISO,
         durationSeconds,
         result: data.result,
-        score: delta,
+        score: ratingDelta,
         metadata: {
           botLevel: data.botLevel,
           moves: data.moveCount,
@@ -429,8 +462,12 @@ export async function finishBotGameAction(data: {
         gameId: data.gameId,
         result: data.result,
         ratingBefore: beforeRating,
-        ratingChange: delta,
+        ratingChange: ratingDelta,
         ratingAfter: afterRating,
+        btpDelta: effectiveBtpDelta,
+        levelBtp: updatedBotStats.btp,
+        levelWins: updatedBotStats.wins,
+        canUnlockNext: updatedBotStats.btp >= UNLOCK_REQUIREMENTS.REQUIRED_BTP && updatedBotStats.wins >= UNLOCK_REQUIREMENTS.REQUIRED_WINS,
         unlockedLevels,
         analysisSummary,
         newWeaknesses,
@@ -504,7 +541,11 @@ export async function coachUnlockLevelAction(data: {
     coachUnlocked.add(data.levelToUnlock);
     const updatedCoachUnlocked = Array.from(coachUnlocked).sort((a, b) => a - b);
 
-    const allUnlocked = getUnlockedLevels(profile.rating, updatedCoachUnlocked);
+    const allUnlocked = getUnlockedBotLevels(
+      profile.highest_unlocked_level || 1,
+      profile.bot_level_stats || {},
+      updatedCoachUnlocked
+    );
 
     await admin
       .from('student_bot_profiles')

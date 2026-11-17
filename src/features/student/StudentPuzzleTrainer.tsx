@@ -9,7 +9,9 @@ import { playChessSound } from '@/utils/chessAudio';
 import {
   recordPuzzleAttempt,
   getStudentPuzzleStats,
+  saveStudentPuzzleStats,
   hydrateStatsFromDb,
+  getTodayDateString,
 } from '@/lib/puzzles/progress';
 import ChessCoachAvatar, { CoachAvatarState } from '@/components/dashboard/ui/ChessCoachAvatar';
 import { customChessPieces } from '@/components/dashboard/ui/ChessPieces';
@@ -402,10 +404,10 @@ export default function StudentPuzzleTrainer() {
       try {
         let url = '';
         if (resolvedMode === 'daily') {
-          url = '/api/puzzles/lichess?type=daily';
+          url = `/api/puzzles/lichess?type=daily&date=${getTodayDateString()}`;
         } else if (resolvedMode === 'mistakes') {
           const currentStats = getStudentPuzzleStats();
-          const mistakes = currentStats.reviewMistakes || [];
+          const mistakes = mistakesQueue.length > 0 ? mistakesQueue : (currentStats.reviewMistakes || []);
           if (mistakes.length === 0) {
             setCurrentPuzzle(null);
             setFeedback({
@@ -421,11 +423,11 @@ export default function StudentPuzzleTrainer() {
         } else {
           const activeTier = tierOverride || difficultyTier;
           let targetRating = currentRating;
-          if (activeTier === 'BEGINNER')     targetRating = 900;
-          else if (activeTier === 'INTERMEDIATE') targetRating = 1300;
-          else if (activeTier === 'ADVANCED')    targetRating = 1700;
-          else if (activeTier === 'EXPERT')      targetRating = 2000;
-          else if (activeTier === 'MASTER')      targetRating = 2200;
+          if (activeTier === 'BEGINNER')          targetRating = 900;
+          else if (activeTier === 'INTERMEDIATE') targetRating = 1200;
+          else if (activeTier === 'ADVANCED')     targetRating = 1600;
+          else if (activeTier === 'EXPERT')       targetRating = 2000;
+          else if (activeTier === 'MASTER')       targetRating = 2300;
 
           const activeTheme = themeOverride !== undefined ? themeOverride : selectedTheme;
           const themeQuery = activeTheme && activeTheme !== 'ALL' ? `&theme=${encodeURIComponent(activeTheme)}` : '';
@@ -445,6 +447,16 @@ export default function StudentPuzzleTrainer() {
           setSolutionFens(fens);
           setStepReviewIndex(0);
 
+          // Highlight opponent's setup move on the board
+          if ((p as any).opponentMove?.from && (p as any).opponentMove?.to) {
+            setLastMoveSquares({
+              from: (p as any).opponentMove.from,
+              to: (p as any).opponentMove.to,
+            });
+          } else {
+            setLastMoveSquares({});
+          }
+
           if (p.id && !seenPuzzlesRef.current.includes(p.id)) {
             seenPuzzlesRef.current.push(p.id);
           }
@@ -456,15 +468,33 @@ export default function StudentPuzzleTrainer() {
           }
 
           setSolveStartTime(Date.now());
-          setFeedback({
-            type: 'neutral',
-            text: `Find the best move for ${p.sideToMove === 'white' ? 'White ⚪' : 'Black ⬛'}! (${MAX_CHANCES} chances remaining)`,
-          });
-          setPetReaction(
-            p.source === 'ACADEMY'
-              ? '♟️ Academy Curated Lesson Puzzle! Find the coach-assigned tactical sequence.'
-              : '⚡ Rated tactical position loaded! Calculate all defensive replies.'
-          );
+
+          // Refresh persistence: check if Daily Challenge or puzzle was already completed today
+          const todayStr = getTodayDateString();
+          const currentStats = getStudentPuzzleStats();
+          const alreadySolvedToday =
+            mode === 'daily' &&
+            ((currentStats.dailyChallengeSolvedDate === todayStr && currentStats.dailyChallengeSolvedPuzzleId === p.id) ||
+              currentStats.historyLog?.some((h) => h.puzzleId === p.id && h.isCorrect && h.date.startsWith(todayStr)));
+
+          if (alreadySolvedToday) {
+            setIsSolved(true);
+            setFeedback({
+              type: 'success',
+              text: `✓ Today's Daily Challenge completed! (+XP & rating awarded). You can review or practice unlimited puzzles.`,
+            });
+            setPetReaction('Daily Challenge completed for today! Keep up the great tactical momentum.');
+          } else {
+            setFeedback({
+              type: 'neutral',
+              text: `Find the best move for ${p.sideToMove === 'white' ? 'White ⚪' : 'Black ⬛'}! (${MAX_CHANCES} chances remaining)`,
+            });
+            setPetReaction(
+              p.source === 'ACADEMY'
+                ? '♟️ Academy Curated Lesson Puzzle! Find the coach-assigned tactical sequence.'
+                : '⚡ Rated tactical position loaded! Calculate all defensive replies.'
+            );
+          }
         } else {
           setFeedback({
             type: 'warn',
@@ -480,7 +510,7 @@ export default function StudentPuzzleTrainer() {
         setLoading(false);
       }
     },
-    [difficultyTier, selectedTheme]
+    [difficultyTier, selectedTheme, mistakesQueue]
   );
 
   // Initial load & Hydration from Database
@@ -785,6 +815,13 @@ export default function StudentPuzzleTrainer() {
       });
       setPetReaction('Masterful tactical vision! Keep this winning streak alive!');
 
+      if (practiceMode === 'daily') {
+        const stats = getStudentPuzzleStats();
+        stats.dailyChallengeSolvedDate = getTodayDateString();
+        stats.dailyChallengeSolvedPuzzleId = currentPuzzle.id;
+        saveStudentPuzzleStats(stats);
+      }
+
       // Record real activity in database & save puzzle result with tactical stats
       try {
         recordStudentActivityAction({
@@ -815,6 +852,7 @@ export default function StudentPuzzleTrainer() {
             timeSeconds: durationSec,
             accuracy: accuracyVal,
             hintsUsed: hintLevel,
+            isDailyChallenge: practiceMode === 'daily',
           }),
         });
 
@@ -1074,6 +1112,12 @@ export default function StudentPuzzleTrainer() {
     } else if (practiceMode === 'mistakes') {
       setCategoryIndex((prev) => prev + 1);
       fetchPuzzle('mistakes', selectedCategory, categoryIndex + 1, targetMatchRating);
+    } else if (practiceMode === 'theme') {
+      setCategoryIndex((prev) => prev + 1);
+      fetchPuzzle('theme', selectedCategory, categoryIndex + 1, targetMatchRating, selectedTheme);
+    } else if (practiceMode === 'rating') {
+      setCategoryIndex((prev) => prev + 1);
+      fetchPuzzle('rating', selectedCategory, categoryIndex + 1, targetMatchRating, undefined, difficultyTier);
     } else {
       setCategoryIndex((prev) => prev + 1);
       fetchPuzzle('unlimited', selectedCategory, categoryIndex + 1, targetMatchRating);
@@ -1151,7 +1195,7 @@ export default function StudentPuzzleTrainer() {
                   onClick={() => {
                     setSelectedTheme(th.id);
                     setCategoryIndex(0);
-                    fetchPuzzle('unlimited', selectedCategory, 0, Math.max(400, studentRating + ladderOffset), th.id);
+                    fetchPuzzle('theme', selectedCategory, 0, Math.max(400, studentRating + ladderOffset), th.id);
                   }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 border ${
                     active
@@ -1182,7 +1226,7 @@ export default function StudentPuzzleTrainer() {
                   onClick={() => {
                     setDifficultyTier(tier.id as any);
                     setCategoryIndex(0);
-                    fetchPuzzle('unlimited', selectedCategory, 0, Math.max(400, studentRating + ladderOffset), undefined, tier.id as any);
+                    fetchPuzzle('rating', selectedCategory, 0, Math.max(400, studentRating + ladderOffset), undefined, tier.id as any);
                   }}
                   className={`p-3 rounded-xl text-center transition-all border flex flex-col items-center gap-1 ${
                     active

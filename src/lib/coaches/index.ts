@@ -1,5 +1,6 @@
 import { createSupabaseAdmin } from '../supabase/admin';
 import { assertAdmin } from '../permissions';
+import { deductStudentSessionForAttendance } from '../payment/entitlements';
 import {
   BaseError,
   DatabaseError,
@@ -1040,9 +1041,14 @@ export async function getCoachAttendanceLogs(): Promise<Result<any[]>> {
  */
 export async function markClassAttendance(
   classId: string,
-  studentAttendance: Array<{ studentProfileId: string; status: 'PRESENT' | 'ABSENT'; feedback?: string }>,
+  studentAttendance: Array<{
+    studentProfileId: string;
+    status: 'PRESENT' | 'ABSENT' | 'CANCELLED' | 'RESCHEDULED';
+    feedback?: string;
+    confirmDeduction?: boolean;
+  }>,
   notes: string
-): Promise<Result<{ success: boolean }>> {
+): Promise<Result<{ success: boolean; deductionsApplied: number }>> {
   try {
     const user = await assertCoach();
     const admin = createSupabaseAdmin();
@@ -1105,7 +1111,9 @@ export async function markClassAttendance(
         .eq('id', report.id);
     }
 
-    // Upsert attendance records
+    let deductionsApplied = 0;
+
+    // Upsert attendance records & conditionally deduct session
     for (const s of studentAttendance) {
       // Check if attendance already logged
       const { data: existing } = await admin
@@ -1133,9 +1141,22 @@ export async function markClassAttendance(
             feedback: s.feedback || null,
           });
       }
+
+      // Mandatory Requirement: Only deduct if student is PRESENT AND coach explicitly confirms deduction
+      if (s.status === 'PRESENT' && s.confirmDeduction) {
+        const deductRes = await deductStudentSessionForAttendance({
+          classId,
+          studentId: s.studentProfileId,
+          coachId: profile.id,
+          notes: s.feedback || notes || 'Confirmed by coach on attendance marking.',
+        });
+        if (deductRes.success && deductRes.deducted) {
+          deductionsApplied++;
+        }
+      }
     }
 
-    return { success: true, data: { success: true } };
+    return { success: true, data: { success: true, deductionsApplied } };
   } catch (error) {
     if (error instanceof BaseError) return { success: false, error };
     return {

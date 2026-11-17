@@ -24,6 +24,8 @@ export interface StudentPuzzleStats {
   themeAccuracy: Record<string, ThemeStat>;
   historyLog: PuzzleLogEntry[];
   reviewMistakes: string[];
+  dailyChallengeSolvedDate?: string;
+  dailyChallengeSolvedPuzzleId?: string;
 }
 
 const STORAGE_KEY = 'chess_student_puzzle_stats_v1';
@@ -62,6 +64,8 @@ export function getDefaultPuzzleStats(): StudentPuzzleStats {
     },
     historyLog: [],
     reviewMistakes: [],
+    dailyChallengeSolvedDate: '',
+    dailyChallengeSolvedPuzzleId: '',
   };
 }
 
@@ -305,6 +309,8 @@ export function hydrateStatsFromDb(dbStats: Partial<StudentPuzzleStats>): Studen
     totalAttempted: typeof dbStats.totalAttempted === 'number' ? Math.max(dbStats.totalAttempted, current.totalAttempted) : current.totalAttempted,
     currentStreak: typeof dbStats.currentStreak === 'number' ? dbStats.currentStreak : current.currentStreak,
     reviewMistakes: Array.isArray(dbStats.reviewMistakes) ? dbStats.reviewMistakes : (current.reviewMistakes || []),
+    dailyChallengeSolvedDate: dbStats.dailyChallengeSolvedDate || current.dailyChallengeSolvedDate || '',
+    dailyChallengeSolvedPuzzleId: dbStats.dailyChallengeSolvedPuzzleId || current.dailyChallengeSolvedPuzzleId || '',
   };
   saveStudentPuzzleStats(updated);
   return updated;

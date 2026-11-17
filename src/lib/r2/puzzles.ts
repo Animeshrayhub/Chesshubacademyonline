@@ -223,18 +223,23 @@ export function mapDifficultyToBandKey(diff: string): string {
   switch (d) {
     case 'beginner':
     case '800':
+    case '900':
       return 'band_0800_0999';
     case 'easy':
     case '1000':
+    case '1100':
       return 'band_1000_1199';
     case 'intermediate':
     case '1200':
+    case '1300':
       return 'band_1200_1399';
     case 'medium':
     case '1400':
+    case '1500':
       return 'band_1400_1599';
     case 'hard':
     case '1600':
+    case '1700':
       return 'band_1600_1799';
     case 'advanced':
     case '1800':
@@ -242,11 +247,13 @@ export function mapDifficultyToBandKey(diff: string): string {
       return 'band_1800_1999';
     case 'expert':
     case '2000':
-    case '2200':
+    case '2100':
       return 'band_2000_2199';
     case 'master':
+    case '2200':
+    case '2300':
     case '2400':
-      return 'band_2400_plus';
+      return 'band_2200_2399';
     default:
       return 'band_1200_1399';
   }

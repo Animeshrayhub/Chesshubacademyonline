@@ -30,6 +30,20 @@ export interface BotLevelConfig {
   personality?: string;
 }
 
+export interface BotLevelProgress {
+  botLevel: number;
+  btp: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  unlocked: boolean;
+  btpNeeded: number; // Max(0, 200 - btp)
+  winsNeeded: number; // Max(0, 6 - wins)
+  canUnlockNext: boolean;
+  dailyPointsEarnedToday?: number;
+  dailyPointsRemainingToday?: number;
+}
+
 export interface StudentBotProfile {
   id: string;
   student_id: string;
@@ -48,6 +62,16 @@ export interface StudentBotProfile {
   training_points?: number;
   highest_unlocked_level?: number;
   solved_quiz_ids?: string[];
+  bot_level_stats?: Record<
+    number,
+    {
+      btp: number;
+      wins: number;
+      draws: number;
+      losses: number;
+      unlocked: boolean;
+    }
+  >;
   created_at: string;
   updated_at: string;
 }
@@ -87,6 +111,7 @@ export interface BotGameRecord {
   student_rating_before: number;
   rating_change: number;
   student_rating_after: number;
+  btp_delta?: number;
   analysis_status: 'pending' | 'analyzing' | 'completed' | 'failed';
   analysis_summary?: GameAnalysisSummary;
   created_at: string;

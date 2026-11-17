@@ -263,7 +263,7 @@ export async function GET(req: Request) {
       } catch {}
     }
 
-    // 1. Live Daily Puzzle from Lichess official endpoint
+    // 1. Live Daily Puzzle from Lichess official endpoint (with deterministic local day fallback)
     if (type === 'daily') {
       try {
         const lichessRes = await fetch('https://lichess.org/api/puzzle/daily', {
@@ -318,63 +318,71 @@ export async function GET(req: Request) {
         console.warn('[Lichess API] Daily puzzle live fetch warning:', liveErr);
       }
 
-      // Safe fallback to first verified puzzle if external network fails
-      const fallback = VERIFIED_CATEGORY_PUZZLES.TACTICS[0];
+      // Consistent deterministic local calendar day fallback
+      const dateStr = searchParams.get('date') || new Date().toISOString().split('T')[0];
+      const dayNum = parseInt(dateStr.replace(/\D/g, ''), 10) || new Date().getDate();
+      const pool = VERIFIED_CATEGORY_PUZZLES.TACTICS;
+      const fallback = pool[dayNum % pool.length] || pool[0];
       return NextResponse.json({
         success: true,
-        puzzle: fallback,
+        puzzle: {
+          ...fallback,
+          category: 'DAILY_PUZZLE',
+        },
       });
     }
 
-    // 2. Academy Puzzle Bank Priority (Matching category and rating)
+    // 2. Academy Puzzle Bank Priority (Only if no specific tactical theme was requested)
     let academyCount = 0;
-    try {
-      const minR = targetRating ? Math.max(400, targetRating - 200) : undefined;
-      const maxR = targetRating ? targetRating + 200 : undefined;
-      const bankRes = await getPuzzleBank({
-        theme: category === 'MIXED' ? undefined : category,
-        minRating: minR,
-        maxRating: maxR,
-        limit: 30,
-      });
+    if (!explicitTheme || explicitTheme === 'ALL') {
+      try {
+        const minR = targetRating ? Math.max(400, targetRating - 200) : undefined;
+        const maxR = targetRating ? targetRating + 200 : undefined;
+        const bankRes = await getPuzzleBank({
+          theme: category === 'MIXED' ? undefined : category,
+          minRating: minR,
+          maxRating: maxR,
+          limit: 30,
+        });
 
-      if (bankRes.success && bankRes.data.puzzles.length > 0) {
-        const academyList = bankRes.data.puzzles;
-        academyCount = academyList.length;
+        if (bankRes.success && bankRes.data.puzzles.length > 0) {
+          const excludeSet = new Set(excludeIds);
+          const eligible = bankRes.data.puzzles.filter((p) => !excludeSet.has(p.id));
+          academyCount = eligible.length;
 
-        // Priority Hybrid: If the student has not completed all Academy puzzles for this tier, serve them first
-        if (index < academyList.length) {
-          const p = academyList[index];
-          let sideToMove: 'white' | 'black' = 'white';
-          try {
-            const c = new Chess(p.fen);
-            sideToMove = c.turn() === 'w' ? 'white' : 'black';
-          } catch {}
+          // Priority Hybrid: If the student has not completed all Academy puzzles for this tier, serve them first
+          if (index < eligible.length) {
+            const p = eligible[index];
+            let sideToMove: 'white' | 'black' = 'white';
+            try {
+              const c = new Chess(p.fen);
+              sideToMove = c.turn() === 'w' ? 'white' : 'black';
+            } catch {}
 
-          return NextResponse.json({
-            success: true,
-            puzzle: {
-              id: p.id,
-              rating: p.rating,
-              fen: p.fen,
-              solution: p.solution,
-              themes: [p.theme || 'tactics'],
-              category: p.difficulty || category,
-              sideToMove,
-              source: 'ACADEMY',
-              title: p.title,
-              hint1: p.hint_1,
-              explanation: p.explanation,
-            },
-            source: 'ACADEMY_BANK',
-            totalInCategory: academyList.length,
-            nextIndex: index + 1,
-          });
+            return NextResponse.json({
+              success: true,
+              puzzle: {
+                id: p.id,
+                rating: p.rating,
+                fen: p.fen,
+                solution: p.solution,
+                themes: [p.theme || 'tactics'],
+                category: p.difficulty || category,
+                sideToMove,
+                source: 'ACADEMY',
+                title: p.title,
+                hint1: p.hint_1,
+                explanation: p.explanation,
+              },
+              source: 'ACADEMY_BANK',
+              totalInCategory: eligible.length,
+              nextIndex: index + 1,
+            });
+          }
         }
-        // When index >= academyList.length, all Academy puzzles in this bracket were completed; smoothly fall through to Lichess.
+      } catch (e) {
+        console.warn('[Puzzles Route] Error querying Academy Puzzle Bank:', e);
       }
-    } catch (e) {
-      console.warn('[Puzzles Route] Error querying Academy Puzzle Bank:', e);
     }
 
     // 3. Cloudflare R2 Category & Rating Pool

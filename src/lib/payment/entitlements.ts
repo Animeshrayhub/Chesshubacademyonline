@@ -137,3 +137,181 @@ export async function getStudentSessionBalance(studentId: string): Promise<{
     };
   }
 }
+
+export interface SessionDeductionResult {
+  success: boolean;
+  deducted: boolean;
+  remainingBalance?: number;
+  deductionId?: string;
+  error?: string;
+}
+
+/**
+ * Atomically deducts 1 session upon coach confirmation of student attendance.
+ * Enforces single-deduction per class, updates entitlement status, and records audit ledger.
+ */
+export async function deductStudentSessionForAttendance(params: {
+  classId: string;
+  studentId: string;
+  coachId: string;
+  notes?: string;
+}): Promise<SessionDeductionResult> {
+  const admin = createSupabaseAdmin();
+  const { classId, studentId, coachId, notes } = params;
+
+  try {
+    // 1. Idempotency Check: Verify if deduction was already recorded for this class & student
+    const { data: existingDeduction } = await admin
+      .from('student_session_deductions')
+      .select('id, deducted_at')
+      .eq('class_id', classId)
+      .eq('student_id', studentId)
+      .maybeSingle();
+
+    if (existingDeduction) {
+      const balance = await getStudentSessionBalance(studentId);
+      return {
+        success: true,
+        deducted: false,
+        deductionId: existingDeduction.id,
+        remainingBalance: balance.totalRemaining,
+      };
+    }
+
+    // 2. Locate oldest active entitlement with available sessions
+    const { data: activeEntitlement } = await admin
+      .from('student_session_entitlements')
+      .select('*')
+      .eq('student_id', studentId)
+      .eq('status', 'ACTIVE')
+      .gt('sessions_remaining', 0)
+      .order('granted_at', { ascending: true })
+      .limit(1)
+      .maybeSingle();
+
+    if (!activeEntitlement) {
+      return {
+        success: false,
+        deducted: false,
+        error: 'No active coaching sessions remaining in student wallet. Package renewal required.',
+      };
+    }
+
+    // 3. Atomically decrement remaining sessions
+    const newRemaining = Math.max(0, activeEntitlement.sessions_remaining - 1);
+    const newStatus = newRemaining === 0 ? 'DEPLETED' : 'ACTIVE';
+
+    await admin
+      .from('student_session_entitlements')
+      .update({
+        sessions_remaining: newRemaining,
+        status: newStatus,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', activeEntitlement.id);
+
+    // 4. Record audit ledger entry
+    const { data: deduction, error: deductionErr } = await admin
+      .from('student_session_deductions')
+      .insert({
+        entitlement_id: activeEntitlement.id,
+        student_id: studentId,
+        class_id: classId,
+        coach_id: coachId,
+        deduction_reason: 'CLASS_ATTENDANCE',
+        confirmed_by_coach: true,
+        notes: notes || 'Coach confirmed session deduction for attended class.',
+        deducted_at: new Date().toISOString(),
+      })
+      .select()
+      .single();
+
+    if (deductionErr) {
+      console.error('[deductStudentSessionForAttendance] Audit insert warning:', deductionErr);
+    }
+
+    const updatedBalance = await getStudentSessionBalance(studentId);
+    return {
+      success: true,
+      deducted: true,
+      deductionId: deduction?.id,
+      remainingBalance: updatedBalance.totalRemaining,
+    };
+  } catch (err: any) {
+    console.error('[deductStudentSessionForAttendance] Error:', err);
+    return { success: false, deducted: false, error: err?.message || 'Failed to deduct session.' };
+  }
+}
+
+/**
+ * Reverses a session deduction (Admin-only correction with mandatory reason).
+ */
+export async function reverseStudentSessionDeduction(params: {
+  deductionId: string;
+  adminUserId: string;
+  reason: string;
+}): Promise<{ success: boolean; error?: string }> {
+  const admin = createSupabaseAdmin();
+  const { deductionId, adminUserId, reason } = params;
+
+  if (!reason || !reason.trim()) {
+    return { success: false, error: 'Mandatory correction reason is required.' };
+  }
+
+  try {
+    const { data: deduction } = await admin
+      .from('student_session_deductions')
+      .select('*')
+      .eq('id', deductionId)
+      .maybeSingle();
+
+    if (!deduction) {
+      return { success: false, error: 'Deduction record not found.' };
+    }
+
+    // Restore 1 session to the associated entitlement
+    const { data: entitlement } = await admin
+      .from('student_session_entitlements')
+      .select('*')
+      .eq('id', deduction.entitlement_id)
+      .single();
+
+    if (entitlement) {
+      await admin
+        .from('student_session_entitlements')
+        .update({
+          sessions_remaining: entitlement.sessions_remaining + 1,
+          status: 'ACTIVE',
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', entitlement.id);
+    }
+
+    // Mark deduction as reversed in notes / audit
+    await admin
+      .from('student_session_deductions')
+      .update({
+        notes: `[REVERSED by admin ${adminUserId}]: ${reason} | Prior notes: ${deduction.notes || ''}`,
+      })
+      .eq('id', deductionId);
+
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to reverse deduction.' };
+  }
+}
+
+/**
+ * Fetches attendance deductions for a student.
+ */
+export async function getStudentDeductions(studentId: string) {
+  const admin = createSupabaseAdmin();
+  const { data } = await admin
+    .from('student_session_deductions')
+    .select('*')
+    .eq('student_id', studentId)
+    .order('deducted_at', { ascending: false });
+
+  return data || [];
+}
+

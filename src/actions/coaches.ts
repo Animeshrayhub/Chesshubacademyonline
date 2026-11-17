@@ -46,7 +46,12 @@ export async function saveStudentNoteServerAction(studentProfileId: string, note
 
 export async function markClassAttendanceAction(
   classId: string,
-  studentAttendance: Array<{ studentProfileId: string; status: 'PRESENT' | 'ABSENT'; feedback?: string }>,
+  studentAttendance: Array<{
+    studentProfileId: string;
+    status: 'PRESENT' | 'ABSENT' | 'CANCELLED' | 'RESCHEDULED';
+    feedback?: string;
+    confirmDeduction?: boolean;
+  }>,
   notes: string
 ) {
   const result = await coachesService.markClassAttendance(classId, studentAttendance, notes);

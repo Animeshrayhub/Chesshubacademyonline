@@ -38,7 +38,7 @@ export default function AttendanceRegistry({ classes, initialLogs }: AttendanceR
   const [loadingStudents, setLoadingStudents] = useState(false);
   
   // Attendance form states
-  const [attendanceStates, setAttendanceStates] = useState<Record<string, { status: 'PRESENT' | 'ABSENT'; feedback: string }>>({});
+  const [attendanceStates, setAttendanceStates] = useState<Record<string, { status: 'PRESENT' | 'ABSENT'; feedback: string; confirmDeduction?: boolean }>>({});
   const [reportNotes, setReportNotes] = useState('');
   const [formError, setFormError] = useState('');
   const [formSuccess, setFormSuccess] = useState(false);
@@ -64,9 +64,9 @@ export default function AttendanceRegistry({ classes, initialLogs }: AttendanceR
     if (res.success && res.data) {
       setEnrolledStudents(res.data);
       // Initialize statuses
-      const initial: Record<string, { status: 'PRESENT' | 'ABSENT'; feedback: string }> = {};
+      const initial: Record<string, { status: 'PRESENT' | 'ABSENT'; feedback: string; confirmDeduction: boolean }> = {};
       res.data.forEach((s: any) => {
-        initial[s.studentProfileId] = { status: 'PRESENT', feedback: '' };
+        initial[s.studentProfileId] = { status: 'PRESENT', feedback: '', confirmDeduction: true };
       });
       setAttendanceStates(initial);
     }
@@ -75,7 +75,11 @@ export default function AttendanceRegistry({ classes, initialLogs }: AttendanceR
   const handleStatusChange = (profileId: string, status: 'PRESENT' | 'ABSENT') => {
     setAttendanceStates((prev) => ({
       ...prev,
-      [profileId]: { ...prev[profileId], status },
+      [profileId]: {
+        ...prev[profileId],
+        status,
+        confirmDeduction: status === 'PRESENT' ? (prev[profileId]?.confirmDeduction ?? true) : false,
+      },
     }));
   };
 
@@ -97,6 +101,7 @@ export default function AttendanceRegistry({ classes, initialLogs }: AttendanceR
       studentProfileId: profileId,
       status: val.status,
       feedback: val.feedback,
+      confirmDeduction: val.status === 'PRESENT' ? Boolean(val.confirmDeduction) : false,
     }));
 
     startTransition(async () => {
@@ -260,6 +265,27 @@ export default function AttendanceRegistry({ classes, initialLogs }: AttendanceR
                         onChange={(e) => handleFeedbackChange(student.studentProfileId, e.target.value)}
                         className="bg-white border border-border text-[10px] px-2.5 py-1 rounded-lg focus:outline-none focus:ring-1 focus:ring-primary w-full text-text-primary"
                       />
+
+                      {/* Coach deduction confirmation required by specification */}
+                      {state.status === 'PRESENT' && (
+                        <label className="flex items-center gap-2 mt-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={state.confirmDeduction ?? true}
+                            onChange={(e) =>
+                              setAttendanceStates((prev) => ({
+                                ...prev,
+                                [student.studentProfileId]: {
+                                  ...prev[student.studentProfileId],
+                                  confirmDeduction: e.target.checked,
+                                },
+                              }))
+                            }
+                            className="rounded text-emerald-600 focus:ring-emerald-500 h-3.5 w-3.5"
+                          />
+                          <span>Confirm 1 coaching session deduction from student wallet</span>
+                        </label>
+                      )}
                     </div>
                   );
                 })}

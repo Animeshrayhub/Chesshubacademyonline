@@ -17,6 +17,8 @@ export interface StudentStats {
   lastPuzzleDate?: string;
   dailyGoalAchieved?: boolean;
   dailyMasterCount?: number;
+  dailyChallengeSolvedDate?: string;
+  dailyChallengeSolvedPuzzleId?: string;
 }
 
 export function parseStudentStats(notes: string | null): StudentStats {
@@ -66,6 +68,8 @@ export function parseStudentStats(notes: string | null): StudentStats {
       lastPuzzleDate: typeof parsed.lastPuzzleDate === 'string' ? parsed.lastPuzzleDate : undefined,
       dailyGoalAchieved: typeof parsed.dailyGoalAchieved === 'boolean' ? parsed.dailyGoalAchieved : false,
       dailyMasterCount: typeof parsed.dailyMasterCount === 'number' ? parsed.dailyMasterCount : 0,
+      dailyChallengeSolvedDate: typeof parsed.dailyChallengeSolvedDate === 'string' ? parsed.dailyChallengeSolvedDate : undefined,
+      dailyChallengeSolvedPuzzleId: typeof parsed.dailyChallengeSolvedPuzzleId === 'string' ? parsed.dailyChallengeSolvedPuzzleId : undefined,
     };
   } catch {
     return defaultStats;

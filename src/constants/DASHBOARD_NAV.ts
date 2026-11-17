@@ -132,6 +132,7 @@ export const STUDENT_NAV: NavItem[] = [
   { label: 'Dashboard',                href: '/dashboard/student',          iconKey: 'layoutDashboard', roles: ['student'] },
   { label: 'Puzzle Training',          href: '/dashboard/student/puzzles',  iconKey: 'puzzle',          roles: ['student'] },
   { label: 'Play Chess',               href: '/dashboard/student/games',    iconKey: 'trophy',          roles: ['student'] },
+  { label: 'My Coaching',              href: '/dashboard/student/coaching', iconKey: 'calendarDays',    roles: ['student'] },
   { label: 'Live Classroom',           href: '/dashboard/student/classes',  iconKey: 'video',           roles: ['student'] },
   { label: 'My Learning',              href: '/dashboard/student/learning', iconKey: 'bookOpen',        roles: ['student'] },
   { label: 'Progress & Achievements',  href: '/dashboard/student/progress', iconKey: 'trendingUp',      roles: ['student'] },

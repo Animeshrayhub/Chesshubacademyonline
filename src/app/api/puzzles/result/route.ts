@@ -176,6 +176,11 @@ export async function POST(req: NextRequest) {
             stats.puzzlesSolved = (stats.puzzlesSolved || 0) + 1;
             stats.reviewMistakes = (stats.reviewMistakes || []).filter((id) => id !== body.puzzleId);
           }
+
+          if (body.solved && (body as any).isDailyChallenge) {
+            stats.dailyChallengeSolvedDate = todayStr;
+            stats.dailyChallengeSolvedPuzzleId = body.puzzleId;
+          }
         } else {
           // Failed or forfeited
           const kFactor = 32;
@@ -270,6 +275,8 @@ export async function GET() {
         todaySolved: todayCount,
         dailyGoalAchieved: goalDone,
         dailyMasterCount: stats.dailyMasterCount || 0,
+        dailyChallengeSolvedDate: stats.dailyChallengeSolvedDate || '',
+        dailyChallengeSolvedPuzzleId: stats.dailyChallengeSolvedPuzzleId || '',
       },
     });
   } catch (err: any) {
