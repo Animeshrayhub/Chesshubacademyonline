@@ -29,17 +29,20 @@ export async function POST(req: Request) {
     const isPaid = cfOrder?.order_status === 'PAID' || order.order_status === 'PAID';
 
     if (isPaid) {
-      // 1. Mark order as PAID in database if still pending
-      if (order.order_status !== 'PAID') {
-        await admin
-          .from('payment_orders')
-          .update({ order_status: 'PAID', updated_at: new Date().toISOString() })
-          .eq('order_id', orderId);
-      }
+      // 1. Mark order as PAID. SECURITY: a single conditional update, so only the call
+      //    that actually moves the order to PAID (here or in the webhook) proceeds to
+      //    count the coupon. Repeated or concurrent calls cannot inflate redemptions.
+      const { data: transitioned } = await admin
+        .from('payment_orders')
+        .update({ order_status: 'PAID', updated_at: new Date().toISOString() })
+        .eq('order_id', orderId)
+        .neq('order_status', 'PAID')
+        .select('order_id');
+      const becamePaidNow = Array.isArray(transitioned) && transitioned.length > 0;
 
-      // 2. Record coupon redemption if coupon was applied
+      // 2. Record coupon redemption once, on the PAID transition only
       const couponCode = order.metadata?.coupon_code || order.coupon_code;
-      if (couponCode) {
+      if (couponCode && becamePaidNow) {
         await recordCouponRedemption(couponCode).catch(() => {});
       }
 
@@ -58,8 +61,7 @@ export async function POST(req: Request) {
           packageName: order.package_name,
           sessions: order.session_count,
           amount: order.order_amount,
-          studentName: order.student_name,
-          customerEmail: order.customer_email,
+          // SECURITY: no student name or email in this unauthenticated response.
           message: 'Payment verified! Your order is safely recorded. Academy staff will assign sessions to your student account.',
         });
       }

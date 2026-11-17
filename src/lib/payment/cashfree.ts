@@ -1,3 +1,4 @@
+import { safeEqual } from '@/lib/security/safeCompare';
 import crypto from 'crypto';
 import type {
   CashfreeCreateOrderRequest,
@@ -61,6 +62,12 @@ export async function createCashfreeOrder(
  */
 export async function fetchCashfreeOrder(orderId: string): Promise<CashfreeOrderResponse | null> {
   if (!CASHFREE_APP_ID || !CASHFREE_SECRET_KEY) {
+    // SECURITY: never report a mock PAID order in production. Missing credentials
+    // must fail closed (order cannot be verified), not grant sessions for free.
+    if (process.env.NODE_ENV === 'production') {
+      console.error('[Cashfree] credentials missing in production; order verification refused');
+      return null;
+    }
     return {
       order_id: orderId,
       order_currency: 'INR',
@@ -95,14 +102,15 @@ export function verifyCashfreeWebhookSignature(
   rawBody: string,
   timestamp: string
 ): boolean {
-  if (!CASHFREE_SECRET_KEY) return true;
+  // SECURITY: without a secret no webhook can be authentic (fail closed).
+  if (!CASHFREE_SECRET_KEY || !signature || !timestamp) return false;
   try {
     const dataToSign = timestamp + rawBody;
     const computedSignature = crypto
       .createHmac('sha256', CASHFREE_SECRET_KEY)
       .update(dataToSign)
       .digest('base64');
-    return computedSignature === signature;
+    return safeEqual(computedSignature, signature);
   } catch (err) {
     console.error('[verifyCashfreeWebhookSignature] error:', err);
     return false;

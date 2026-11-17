@@ -49,15 +49,19 @@ export async function POST(req: Request) {
           })
           .catch((e: any) => console.error('[Webhook transaction insert notice]', e?.message));
 
-        // 2. Mark order as PAID
-        await admin
+        // 2. Mark order as PAID (conditional: only the first PAID transition proceeds
+        //    to count the coupon, so webhook retries / replays cannot inflate it)
+        const { data: transitioned } = await admin
           .from('payment_orders')
           .update({ order_status: 'PAID', updated_at: new Date().toISOString() })
-          .eq('order_id', orderId);
+          .eq('order_id', orderId)
+          .neq('order_status', 'PAID')
+          .select('order_id');
+        const becamePaidNow = Array.isArray(transitioned) && transitioned.length > 0;
 
-        // 3. Record coupon redemption if applicable
+        // 3. Record coupon redemption once, on the PAID transition only
         const couponCode = order.metadata?.coupon_code || order.coupon_code;
-        if (couponCode) {
+        if (couponCode && becamePaidNow) {
           await recordCouponRedemption(couponCode).catch(() => {});
         }
 
