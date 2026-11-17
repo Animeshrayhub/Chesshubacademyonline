@@ -1,8 +1,19 @@
 import { NextResponse } from 'next/server';
 import { createSupabaseAdmin } from '@/lib/supabase/admin';
+import { getCurrentUser } from '@/lib/supabase/auth';
 import { CAPTURING_PIECES_PUZZLES, getCapturingPiecesPgn } from '@/data/seedCapturingPieces';
 
 export async function GET() {
+  // SECURITY: this writes curriculum, homework and puzzle content with service-role
+  // privileges, so only a verified administrator may run it.
+  const currentUser = await getCurrentUser();
+  if (!currentUser) {
+    return NextResponse.json({ error: 'Authentication required' }, { status: 401 });
+  }
+  if (currentUser.role !== 'ADMIN') {
+    return NextResponse.json({ error: 'Administrator access required' }, { status: 403 });
+  }
+
   try {
     const admin = createSupabaseAdmin();
     const results: Record<string, any> = {};

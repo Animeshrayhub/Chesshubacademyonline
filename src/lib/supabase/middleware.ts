@@ -66,8 +66,13 @@ export async function updateSession(request: NextRequest) {
   let user: any = null;
   let error: any = null;
 
-  if (accessToken && accessToken.includes(':')) {
-    // Mock authentication token session
+  // SECURITY: mock sessions ("email:ROLE" tokens) exist only for local development
+  // with mock auth explicitly enabled. They are never honoured in production.
+  const mockAuthEnabled =
+    process.env.NODE_ENV !== 'production' && process.env.NEXT_PUBLIC_MOCK_AUTH === 'true';
+
+  if (mockAuthEnabled && accessToken && accessToken.includes(':')) {
+    // Mock authentication token session (local development only)
     const parts = accessToken.split(':');
     const email = parts[0];
     const role = (parts[1] || 'STUDENT').toUpperCase();
@@ -78,36 +83,15 @@ export async function updateSession(request: NextRequest) {
       app_metadata: { role },
     };
     error = null;
-  } else if (accessToken) {
+  } else if (accessToken && !accessToken.includes(':')) {
+    // SECURITY: a session is accepted ONLY if Supabase Auth verifies the token
+    // (signature, expiry, user still exists). There is deliberately no fallback
+    // that decodes an unverified JWT: on any verification failure the request is
+    // treated as unauthenticated (fail closed), and the refresh-token path below
+    // gets one chance to obtain a fresh, verified session.
     const res = await supabase.auth.getUser(accessToken);
-    user = res.data?.user ?? null;
-    error = res.error;
-
-    // Fallback: If network / API key issue, verify and decode JWT directly
-    if (!user && accessToken.includes('.')) {
-      try {
-        const parts = accessToken.split('.');
-        if (parts[1]) {
-          const payload = JSON.parse(
-            typeof atob === 'function'
-              ? atob(parts[1])
-              : Buffer.from(parts[1], 'base64').toString('utf-8')
-          );
-          const nowSeconds = Math.floor(Date.now() / 1000);
-          if (!payload.exp || payload.exp > nowSeconds) {
-            user = {
-              id: payload.sub || payload.user_id,
-              email: payload.email || '',
-              user_metadata: payload.user_metadata || {},
-              app_metadata: payload.app_metadata || {},
-            };
-            error = null;
-          }
-        }
-      } catch (jwtErr) {
-        console.error('JWT decode fallback error in middleware:', jwtErr);
-      }
-    }
+    user = !res.error && res.data?.user ? res.data.user : null;
+    error = res.error ?? (user ? null : new Error('Session could not be verified'));
   }
 
   if ((error || !user) && refreshToken) {

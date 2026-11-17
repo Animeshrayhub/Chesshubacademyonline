@@ -61,3 +61,6 @@ skills-lock.json
 supabase/.temp/
 
 
+
+# security test run output
+tests/security/results/

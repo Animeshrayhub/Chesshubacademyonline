@@ -46,8 +46,13 @@ export async function signIn(email: string, password: string): Promise<SignInRes
       } catch {}
     }
 
-    // Fallback for local development ONLY IF NEXT_PUBLIC_MOCK_AUTH is explicitly set to 'true'
-    if ((authError || !authData?.user) && env.NEXT_PUBLIC_MOCK_AUTH === 'true') {
+    // Fallback for local development ONLY: mock auth must be explicitly enabled and is
+    // never available in a production build.
+    if (
+      (authError || !authData?.user) &&
+      process.env.NODE_ENV !== 'production' &&
+      env.NEXT_PUBLIC_MOCK_AUTH === 'true'
+    ) {
       const { getMockSupabaseClient } = await import('./supabase/mockClient');
       const mockClient = getMockSupabaseClient();
       const mockRes = await mockClient.auth.signInWithPassword({ email: cleanEmail, password });
@@ -84,16 +89,12 @@ export async function signIn(email: string, password: string): Promise<SignInRes
       };
     }
 
-    // Check if user is a designated administrator or coach
-    const isAdminEmail =
-      cleanEmail === 'royduguu786@gmail.com' ||
-      cleanEmail === 'admin@chesshub.com' ||
-      cleanEmail.startsWith('admin@');
-
-    const isCoachEmail =
-      cleanEmail === 'animesh@gmail.com' ||
-      cleanEmail === 'coach.alex@chesshub.com' ||
-      cleanEmail.startsWith('coach@');
+    // SECURITY: roles come only from the public.users record, or (when a record must be
+    // created) from server-controlled app_metadata. Email addresses and user-editable
+    // user_metadata never grant a role. Dashboard access is enforced separately by
+    // middleware using the database role.
+    const { resolveTrustedRole } = await import('./supabase/auth');
+    const trustedMetadataRole = resolveTrustedRole(authData.user.app_metadata?.role);
 
     // Fetch user profile to retrieve role
     let profile: any = null;
@@ -155,9 +156,7 @@ export async function signIn(email: string, password: string): Promise<SignInRes
         profile = dbProfile;
       } else {
         // Auto-create missing user record for newly registered Auth user using trusted auth metadata
-        const fallbackRole = isAdminEmail
-          ? 'ADMIN'
-          : (authData.user.app_metadata?.role || authData.user.user_metadata?.role || 'STUDENT').toString().toUpperCase();
+        const fallbackRole = trustedMetadataRole;
         const firstName = authData.user.user_metadata?.first_name || cleanEmail.split('@')[0];
         const lastName = authData.user.user_metadata?.last_name || 'User';
         const username = authData.user.user_metadata?.username || cleanEmail.split('@')[0];
@@ -190,9 +189,7 @@ export async function signIn(email: string, password: string): Promise<SignInRes
 
     // Fallback profile if database query fails or offline mock mode
     if (!profile) {
-      const metaRole = isAdminEmail
-        ? 'ADMIN'
-        : (authData.user.app_metadata?.role || authData.user.user_metadata?.role || 'STUDENT').toString().toUpperCase();
+      const metaRole = trustedMetadataRole;
       profile = {
         id: authData.user.id,
         username: authData.user.user_metadata?.username || cleanEmail.split('@')[0],
@@ -202,12 +199,6 @@ export async function signIn(email: string, password: string): Promise<SignInRes
         role: metaRole,
         is_active: true,
       };
-    }
-
-    if (isAdminEmail) {
-      profile.role = 'ADMIN';
-    } else if (isCoachEmail) {
-      profile.role = 'COACH';
     }
 
     if (!profile.is_active) {
@@ -226,19 +217,13 @@ export async function signIn(email: string, password: string): Promise<SignInRes
       STUDENT: 'student',
     };
 
-    let mappedRole = roleMapping[dbRoleUpper];
+    const mappedRole = roleMapping[dbRoleUpper];
     if (!mappedRole) {
-      if (isAdminEmail) {
-        mappedRole = 'admin';
-      } else if (isCoachEmail) {
-        mappedRole = 'coach';
-      } else {
-        await authClient.auth.signOut();
-        return {
-          success: false,
-          error: 'Your account role could not be verified. Please contact the administrator.',
-        };
-      }
+      await authClient.auth.signOut();
+      return {
+        success: false,
+        error: 'Your account role could not be verified. Please contact the administrator.',
+      };
     }
 
     const fullName = `${profile.first_name || ''} ${profile.last_name || ''}`.trim() || profile.username;

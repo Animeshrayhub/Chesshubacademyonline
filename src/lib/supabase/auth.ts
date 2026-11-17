@@ -16,6 +16,17 @@ export interface UserSessionProfile {
   status?: string;
 }
 
+const TRUSTED_ROLES: readonly UserRole[] = ['ADMIN', 'COACH', 'STUDENT'];
+
+/**
+ * Resolve a role from a server-controlled source (app_metadata). Anything
+ * missing or unrecognised falls back to the least-privileged role, STUDENT.
+ */
+export function resolveTrustedRole(appMetadataRole: unknown): UserRole {
+  const candidate = typeof appMetadataRole === 'string' ? appMetadataRole.trim().toUpperCase() : '';
+  return (TRUSTED_ROLES as readonly string[]).includes(candidate) ? (candidate as UserRole) : 'STUDENT';
+}
+
 /**
  * Sign in with email and password.
  */
@@ -57,12 +68,9 @@ export async function signIn(email: string, password: string) {
     .maybeSingle();
 
   if (!profile) {
-    // Auto-create/auto-heal missing user record from Auth metadata
-    const userRole = (
-      authData.user.app_metadata?.role ||
-      authData.user.user_metadata?.role ||
-      'STUDENT'
-    ).toUpperCase() as UserRole;
+    // Auto-create/auto-heal missing user record. Role comes only from
+    // server-controlled app_metadata (never user-editable user_metadata).
+    const userRole = resolveTrustedRole(authData.user.app_metadata?.role);
 
     const firstName = authData.user.user_metadata?.first_name || 'Chess';
     const lastName = authData.user.user_metadata?.last_name || 'User';
@@ -162,21 +170,11 @@ export async function getCurrentUser(): Promise<UserSessionProfile | null> {
         }
 
         if (tokenStr) {
-          const { data: userData } = await supabase.auth.getUser(tokenStr);
-          authUser = userData?.user ?? null;
-
-          if (!authUser && tokenStr.includes('.')) {
-            const parts = tokenStr.split('.');
-            if (parts[1]) {
-              const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf-8'));
-              authUser = {
-                id: payload.sub || payload.user_id,
-                email: payload.email || '',
-                user_metadata: payload.user_metadata || {},
-                app_metadata: payload.app_metadata || {},
-              };
-            }
-          }
+          // SECURITY: the token is accepted ONLY if Supabase Auth verifies it
+          // (signature, expiry, and that the user still exists). Never decode
+          // an unverified JWT payload and trust its claims.
+          const { data: userData, error: userError } = await supabase.auth.getUser(tokenStr);
+          authUser = !userError && userData?.user ? userData.user : null;
         }
       }
     } catch (e) {}
@@ -193,11 +191,9 @@ export async function getCurrentUser(): Promise<UserSessionProfile | null> {
 
   if (!profile) {
     const email = authUser.email || '';
-    const userRole = (
-      authUser.app_metadata?.role ||
-      authUser.user_metadata?.role ||
-      (email.toLowerCase().includes('admin') ? 'ADMIN' : email.toLowerCase().includes('coach') ? 'COACH' : 'STUDENT')
-    ).toUpperCase() as UserRole;
+    // SECURITY: only server-controlled app_metadata may carry a role.
+    // user_metadata is editable by the user, and email text proves nothing.
+    const userRole = resolveTrustedRole(authUser.app_metadata?.role);
 
     const firstName = authUser.user_metadata?.first_name || email.split('@')[0] || 'Chess';
     const lastName = authUser.user_metadata?.last_name || 'User';

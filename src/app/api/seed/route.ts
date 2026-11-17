@@ -1,7 +1,24 @@
 import { NextResponse } from 'next/server';
 import { createSupabaseAdmin } from '@/lib/supabase/admin';
 
+/**
+ * SECURITY: this route deletes and recreates demo accounts with passwords that are
+ * published in source code. It must never be reachable on a deployed site.
+ * It only runs in local development when ENABLE_DEV_SEED_ROUTES=true is set;
+ * everywhere else it responds 404 and touches nothing.
+ */
+function devSeedEnabled(): boolean {
+  return process.env.NODE_ENV !== 'production' && process.env.ENABLE_DEV_SEED_ROUTES === 'true';
+}
+
 export async function GET() {
+  if (!devSeedEnabled()) {
+    return NextResponse.json({ error: 'Not found' }, { status: 404 });
+  }
+  return runDevSeed();
+}
+
+async function runDevSeed() {
   try {
     const adminClient = createSupabaseAdmin();
 
