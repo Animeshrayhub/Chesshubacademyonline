@@ -5,6 +5,9 @@
  */
 
 import { createSupabaseAdmin } from '../supabase/admin';
+import { isTableKnownMissing, noteTableError } from '../supabase/tableAvailability';
+
+const IDEMPOTENCY_TABLE = 'classroom_idempotency_keys';
 
 const inMemoryMutationCache = new Map<string, { timestamp: number; result: any }>();
 const MUTATION_TTL_MS = 60000; // 1 minute local in-memory cache
@@ -23,14 +26,16 @@ export async function checkProcessedMutation(mutationId?: string): Promise<any |
     return local.result;
   }
 
-  // 2. Distributed Database check
+  // 2. Distributed Database check (skipped while the table is known to be missing)
+  if (isTableKnownMissing(IDEMPOTENCY_TABLE)) return null;
   try {
     const admin = createSupabaseAdmin();
     const { data, error } = await admin
-      .from('classroom_idempotency_keys')
+      .from(IDEMPOTENCY_TABLE)
       .select('result, expires_at')
       .eq('key', mutationId)
       .maybeSingle();
+    noteTableError(IDEMPOTENCY_TABLE, error);
 
     if (!error && data && new Date(data.expires_at).getTime() > Date.now()) {
       // Warm local cache
@@ -68,10 +73,11 @@ export async function recordProcessedMutation(
     }
   }
 
-  // 2. Persist to PostgreSQL idempotency table (TTL = 5 mins)
+  // 2. Persist to PostgreSQL idempotency table (TTL = 5 mins; skipped while the table is missing)
+  if (isTableKnownMissing(IDEMPOTENCY_TABLE)) return;
   try {
     const admin = createSupabaseAdmin();
-    await admin.from('classroom_idempotency_keys').upsert(
+    const { error: upsertError } = await admin.from(IDEMPOTENCY_TABLE).upsert(
       {
         key: mutationId,
         session_id: sessionId || null,
@@ -82,6 +88,7 @@ export async function recordProcessedMutation(
       },
       { onConflict: 'key' }
     );
+    noteTableError(IDEMPOTENCY_TABLE, upsertError);
   } catch (err) {
     // Table missing fallback
   }

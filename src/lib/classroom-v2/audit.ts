@@ -5,6 +5,7 @@
  */
 
 import { createSupabaseAdmin } from '../supabase/admin';
+import { isTableKnownMissing, noteTableError } from '../supabase/tableAvailability';
 
 export type ClassroomAuditAction =
   | 'COACH_STARTED_CLASS'
@@ -65,6 +66,9 @@ export async function logClassroomAudit({
     timestamp,
   });
 
+  // The in-memory entry above is kept; skip the database call while the table is known to be missing.
+  if (isTableKnownMissing('classroom_audit_logs')) return;
+
   try {
     const admin = createSupabaseAdmin();
     const { error } = await admin.from('classroom_audit_logs').insert({
@@ -79,6 +83,7 @@ export async function logClassroomAudit({
     });
 
     if (error) {
+      noteTableError('classroom_audit_logs', error);
       console.warn(`[Classroom Audit] (${action}): ${error.message}`);
     }
   } catch (err: any) {

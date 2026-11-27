@@ -65,6 +65,12 @@ export async function getZoomSignatureAction(classId: string) {
       return { success: false, error: { message: 'Class session not found.' } };
     }
 
+    // SECURITY: only the class's coach, its enrolled students and admins may get a join signature.
+    const { isUserClassMember } = await import('@/lib/classes/membership');
+    if (!(await isUserClassMember(user.id, user.role, classId))) {
+      return { success: false, error: { message: 'You do not have access to this class.' } };
+    }
+
     // 2. Determine and sanitize meeting number
     const meetingNumberFromUrl = (cls.zoom_join_url || '').match(/\/j\/(\d+)/)?.[1] || '';
     const rawMeetingNumber = (cls.zoom_meeting_id || meetingNumberFromUrl || '').trim();

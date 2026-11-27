@@ -250,12 +250,14 @@ export async function createClass(data: CreateClassInput): Promise<Result<DbClas
     }
 
     if (!coachProfileId) {
-      const { data: fallbackProf } = await admin
-        .from('coach_profiles')
-        .select('id')
-        .limit(1)
-        .maybeSingle();
-      coachProfileId = fallbackProf?.id || '00000000-0000-0000-0000-000000000000';
+      // SAFETY: never guess a coach. Assigning "any" coach (or an all-zero ID) hides the class
+      // from the coach it was meant for.
+      return {
+        success: false,
+        error: new NotFoundError(
+          'Could not find or create a coach profile for the selected coach. The class was not created.'
+        ),
+      };
     }
 
     // 1. Capacity Limits Enforcement (Requirement 3)
@@ -309,16 +311,19 @@ export async function createClass(data: CreateClassInput): Promise<Result<DbClas
         data.zoomJoinUrl
       );
 
-      const videoData = videoRes.data || {
-        meetingId: `1234567890`,
-        joinUrl: `https://zoom.us/j/1234567890`,
-        startUrl: `https://zoom.us/j/1234567890`,
-        provider: 'ZOOM' as VideoProvider,
-      };
+      // SAFETY: never invent a meeting. If Zoom could not create one, the class is still saved
+      // (without a link) and Zoom is provisioned when the coach starts the class.
+      const videoData = videoRes.success ? videoRes.data : undefined;
+      if (!videoData) {
+        console.warn(
+          '[createClass] Zoom meeting was not created; class saved without a meeting link.',
+          videoRes.success ? '' : videoRes.error?.message
+        );
+      }
 
-      finalZoomJoinUrl = data.zoomJoinUrl || videoData.joinUrl;
-      finalZoomStartUrl = data.zoomStartUrl || videoData.startUrl;
-      finalZoomMeetingId = videoData.meetingId;
+      finalZoomJoinUrl = data.zoomJoinUrl || videoData?.joinUrl || null;
+      finalZoomStartUrl = data.zoomStartUrl || videoData?.startUrl || null;
+      finalZoomMeetingId = videoData?.meetingId ?? null;
     }
 
     // Insert class with resilient schema fallback (handles missing columns gracefully)
@@ -659,10 +664,12 @@ export async function updateClass(id: string, data: UpdateClassInput): Promise<R
       if (data.googleMeetSpaceId !== undefined) {
         updates.google_meet_space_id = data.googleMeetSpaceId;
       }
-      // Never store Google Meet links or IDs in Zoom fields
+      // Keep the Meet link in the join/start URL fields too (same as createClass). Databases
+      // without a google_meet_uri column would otherwise lose the link on every edit.
+      const meetUrl = typeof updates.google_meet_uri === 'string' && updates.google_meet_uri ? updates.google_meet_uri : null;
       updates.zoom_meeting_id = null;
-      updates.zoom_join_url = null;
-      updates.zoom_start_url = null;
+      updates.zoom_join_url = meetUrl;
+      updates.zoom_start_url = meetUrl;
     } else if (isExplicitZoom) {
       updates.meeting_provider = 'ZOOM';
       updates.google_meet_space_id = null;
@@ -690,12 +697,27 @@ export async function updateClass(id: string, data: UpdateClassInput): Promise<R
     }
 
     // Update class details
-    const { data: updated, error } = await admin
-      .from('classes')
-      .update(updates)
-      .eq('id', id)
-      .select()
-      .single();
+    // Resilient to databases that lack optional columns (same approach as createClass): drop the
+    // missing column and retry instead of failing the whole edit with "Failed to update class".
+    let updated: any = null;
+    let error: any = null;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const res = await admin.from('classes').update(updates).eq('id', id).select().single();
+      if (!res.error && res.data) {
+        updated = res.data;
+        error = null;
+        break;
+      }
+      if (res.error?.code === 'PGRST204') {
+        const match = res.error.message.match(/Could not find the '([^']+)' column/);
+        if (match && match[1] && match[1] in updates) {
+          delete updates[match[1]];
+          continue;
+        }
+      }
+      error = res.error;
+      break;
+    }
 
     if (error || !updated) {
       return { success: false, error: new DatabaseError('Failed to update class', error) };

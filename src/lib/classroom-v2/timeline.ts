@@ -3,6 +3,7 @@
  */
 
 import { createSupabaseAdmin } from '../supabase/admin';
+import { isTableKnownMissing, noteTableError } from '../supabase/tableAvailability';
 
 export type TimelineEventType =
   | 'CLASS_STARTED'
@@ -24,15 +25,17 @@ export async function logClassroomTimelineEvent(
   eventType: TimelineEventType,
   metadata: Record<string, any> = {}
 ): Promise<void> {
+  if (isTableKnownMissing('classroom_timeline_events')) return;
   try {
     const admin = createSupabaseAdmin();
-    await admin.from('classroom_timeline_events').insert({
+    const { error } = await admin.from('classroom_timeline_events').insert({
       class_id: classId,
       session_id: sessionId,
       event_type: eventType,
       metadata,
       created_at: new Date().toISOString(),
     });
+    noteTableError('classroom_timeline_events', error);
   } catch (err) {
     console.warn('[Timeline Event Logging Warning]', eventType, err);
   }

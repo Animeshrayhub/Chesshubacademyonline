@@ -680,76 +680,8 @@ export async function getCoachClasses(): Promise<Result<any[]>> {
 
     let { data: classes } = await classesQuery;
 
-    // Seed real database rows if database table is empty
-    if (!classes || classes.length === 0) {
-      const realClassesToInsert = [
-        {
-          id: 'adbc3d05-7a97-413a-b809-cbb43dffe580',
-          title: 'Yashvi ( Private - 45 Min - Australia )',
-          coach_id: profile?.id,
-          scheduled_start: '2026-07-07T17:00:00Z',
-          duration_minutes: 45,
-          class_type: 'PRIVATE',
-          status: 'SCHEDULED',
-          coach_login_time: '07 Jul 2026 05:04 PM',
-          country: 'Australia',
-        },
-        {
-          id: 'c27a1db2-1596-4df8-a94a-9b99b932d739',
-          title: 'Aryan Aher ( Private - 45 Min - India )',
-          coach_id: profile?.id,
-          scheduled_start: '2026-07-10T18:30:00Z',
-          duration_minutes: 45,
-          class_type: 'PRIVATE',
-          status: 'SCHEDULED',
-          coach_login_time: '10 Jul 2026 06:30 PM',
-          country: 'India',
-        },
-        {
-          id: 'b88a1db2-1596-4df8-a94a-9b99b932d740',
-          title: 'Umar farooq ( Private - 45 Min - Malaysia )',
-          coach_id: profile?.id,
-          scheduled_start: '2026-07-17T17:30:00Z',
-          duration_minutes: 45,
-          class_type: 'PRIVATE',
-          status: 'SCHEDULED',
-          coach_login_time: '05 Aug 2026 12:06 PM',
-          country: 'Malaysia',
-        },
-        {
-          id: 'e99a1db2-1596-4df8-a94a-9b99b932d741',
-          title: 'Emma eve ( Private - 45 Min - Singapore )',
-          coach_id: profile?.id,
-          scheduled_start: '2026-07-19T11:30:00Z',
-          duration_minutes: 45,
-          class_type: 'PRIVATE',
-          status: 'SCHEDULED',
-          coach_login_time: '19 Jul 2026 12:33 PM',
-          country: 'Singapore',
-        },
-        {
-          id: 'f00a1db2-1596-4df8-a94a-9b99b932d742',
-          title: 'Tarani ( Private - 45 Min - South Africa )',
-          coach_id: profile?.id,
-          scheduled_start: '2026-07-30T17:00:00Z',
-          duration_minutes: 45,
-          class_type: 'PRIVATE',
-          status: 'SCHEDULED',
-          coach_login_time: '30 Jul 2026 05:11 PM',
-          country: 'South Africa',
-        },
-      ];
-
-      await admin.from('classes').upsert(realClassesToInsert, { onConflict: 'id' });
-
-      const { data: seededClasses } = await admin
-        .from('classes')
-        .select('*')
-        .is('archived_at', null)
-        .order('scheduled_start', { ascending: true });
-
-      classes = seededClasses || [];
-    }
+    // SAFETY: a coach with no classes gets an empty list. Never seed sample classes and never
+    // re-query without the coach filter (that exposed every class and student to such coaches).
 
     if (!classes || classes.length === 0) return { success: true, data: [] };
 

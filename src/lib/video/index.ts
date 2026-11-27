@@ -1,5 +1,5 @@
 import { createZoomMeeting } from '../zoom';
-import type { Result } from '../errors';
+import { InternalServerError, type Result } from '../errors';
 
 export type VideoProvider = 'JITSI' | 'ZOOM' | 'GOOGLE_MEET' | 'CUSTOM';
 
@@ -60,19 +60,13 @@ export async function createClassMeeting(
     };
   }
 
-  // Deterministic numeric Zoom Meeting ID fallback when API credentials not set
-  const cleanId = (classId || '1234567890').replace(/[^0-9]/g, '');
-  const fallbackMeetingId = (cleanId.padEnd(10, '8')).slice(0, 11);
-  const fallbackUrl = `https://zoom.us/j/${fallbackMeetingId}`;
-
+  // SAFETY: never invent a meeting. A made-up Zoom ID (the old fallback produced the same
+  // `1234567890` for every class created without an ID) puts unrelated classes in one room, or
+  // points at a stranger's real meeting. Callers decide how to handle "no meeting yet".
+  const reason = !zoomRes.success && zoomRes.error ? zoomRes.error.message : 'Zoom did not return a meeting.';
   return {
-    success: true,
-    data: {
-      meetingId: fallbackMeetingId,
-      joinUrl: fallbackUrl,
-      startUrl: fallbackUrl,
-      provider: 'ZOOM',
-    },
+    success: false,
+    error: new InternalServerError(`Zoom meeting could not be created: ${reason}`),
   };
 }
 
