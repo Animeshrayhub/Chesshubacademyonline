@@ -5,6 +5,7 @@ import { useClassroomState } from './ClassroomStateProvider';
 import ClassroomBoard from './ClassroomBoard';
 import ClassroomNotation from './ClassroomNotation';
 import ClassroomChat from './ClassroomChat';
+import { isChatShownToViewer } from '@/lib/classroom-v2/chat';
 import ClassroomParticipants from './ClassroomParticipants';
 import ClassroomQuiz from './ClassroomQuiz';
 import ClassroomResponses from './ClassroomResponses';
@@ -95,6 +96,7 @@ export default function ClassroomShell({
     onToggleRevealResponses,
     onEvaluateResponse,
     onSendMessage,
+    onRetryMessage,
     onToggleRaiseHand,
     onCoachLowerHand,
     onCoachLowerAllHands,
@@ -123,14 +125,22 @@ export default function ClassroomShell({
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   // Unread chat and participant notification tracking
-  const [lastReadMsgCount, setLastReadMsgCount] = useState(messages.length);
+  // Only messages from other people that this viewer can actually see count as unread.
+  const incomingChatCount = useMemo(
+    () =>
+      messages.filter(
+        (m) => m.senderId !== userId && isChatShownToViewer(m, { userId, role })
+      ).length,
+    [messages, userId, role]
+  );
+  const [lastReadMsgCount, setLastReadMsgCount] = useState(incomingChatCount);
   useEffect(() => {
     if (activeTab === 'chat') {
-      setLastReadMsgCount(messages.length);
+      setLastReadMsgCount(incomingChatCount);
     }
-  }, [activeTab, messages.length]);
+  }, [activeTab, incomingChatCount]);
 
-  const unreadChatCount = activeTab === 'chat' ? 0 : Math.max(0, messages.length - lastReadMsgCount);
+  const unreadChatCount = activeTab === 'chat' ? 0 : Math.max(0, incomingChatCount - lastReadMsgCount);
   const onlineCount = useMemo(() => participants.filter((p) => p.isOnline).length, [participants]);
   const raisedHandsCount = useMemo(() => participants.filter((p) => p.raisedHand).length, [participants]);
   const raisedHandStudents = useMemo(
@@ -201,7 +211,14 @@ export default function ClassroomShell({
       const entry = entries[0];
       if (!entry) return;
       const { width, height } = entry.contentRect;
-      const size = Math.floor(Math.min(width, height) - 8);
+      // On desktop the board column has a fixed height, so the board must fit it (leaving room for
+      // the two player/material bars above and below the board). On tablet/phone the column simply
+      // grows with its content, so only the width limits the board — constraining by height there
+      // would feed back on itself and shrink the board.
+      const isDesktopGrid = typeof window !== 'undefined' && window.matchMedia('(min-width: 1024px)').matches;
+      const BARS_AND_MARGINS = 116; // two player bars + the status row + margins
+      const limit = isDesktopGrid ? Math.min(width, height - BARS_AND_MARGINS) : width;
+      const size = Math.floor(limit - 8);
       setBoardWidth(size > 100 ? size : undefined);
     });
     observer.observe(el);
@@ -710,7 +727,7 @@ export default function ClassroomShell({
   }, [isCoach, snapshot.sessionSummary, userId, participants]);
 
   return (
-    <div className="flex flex-col min-h-screen lg:h-screen w-screen bg-[#0B0F19] text-white overflow-x-hidden overflow-y-auto lg:overflow-hidden font-sans select-none relative">
+    <div className="flex flex-col min-h-screen lg:h-screen lg:h-dvh w-full bg-[#0B0F19] text-white overflow-x-hidden overflow-y-auto lg:overflow-hidden font-sans select-none relative">
       {/* ── Coach Reconnecting Grace Period Banner ──────────────────────────── */}
       {isCoachReconnecting && (
         <div className="bg-amber-500/20 border-b border-amber-500/40 px-4 py-2 text-center text-xs text-amber-300 font-semibold flex items-center justify-center gap-2 animate-pulse z-50">
@@ -847,7 +864,19 @@ export default function ClassroomShell({
         {/* Center: Live Realtime Server-Time Timer & Telemetry */}
         <div className="flex items-center gap-2 shrink-0">
           <div className="flex items-center gap-1.5 sm:gap-2 bg-slate-950/70 border border-slate-800 px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-full shadow-inner">
-            <span className="w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full bg-emerald-500 animate-pulse" />
+            {/* The dot doubles as the connection light on phones, where the full status chip is hidden */}
+            <span
+              role="status"
+              aria-label={`Classroom connection: ${connectionState}`}
+              title={`Classroom connection: ${connectionState}`}
+              className={`w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full ${
+                connectionState === 'connected'
+                  ? 'bg-emerald-500 animate-pulse'
+                  : connectionState === 'disconnected'
+                  ? 'bg-rose-500'
+                  : 'bg-amber-400 animate-pulse'
+              }`}
+            />
             <span className="hidden sm:inline text-xs font-bold text-slate-300 uppercase tracking-wider">Live Time:</span>
             <span className="text-xs sm:text-sm font-black font-mono text-emerald-400">{formatTimer(elapsedSeconds)}</span>
           </div>
@@ -857,7 +886,7 @@ export default function ClassroomShell({
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium ${
                 connectionState === 'connected'
                   ? 'bg-emerald-950/50 border-emerald-800/60 text-emerald-300'
-                  : connectionState === 'reconnecting'
+                  : connectionState === 'reconnecting' || connectionState === 'connecting'
                   ? 'bg-amber-950/50 border-amber-800/60 text-amber-300 animate-pulse'
                   : 'bg-rose-950/50 border-rose-800/60 text-rose-300'
               }`}
@@ -867,7 +896,7 @@ export default function ClassroomShell({
                 className={`w-1.5 h-1.5 rounded-full ${
                   connectionState === 'connected'
                     ? 'bg-emerald-400'
-                    : connectionState === 'reconnecting'
+                    : connectionState === 'reconnecting' || connectionState === 'connecting'
                     ? 'bg-amber-400'
                     : 'bg-rose-400'
                 }`}
@@ -877,6 +906,8 @@ export default function ClassroomShell({
                   ? 'Connected'
                   : connectionState === 'reconnecting'
                   ? 'Reconnecting...'
+                  : connectionState === 'connecting'
+                  ? 'Connecting...'
                   : 'Offline'}
               </span>
             </div>
@@ -1170,6 +1201,7 @@ export default function ClassroomShell({
               darkSquareColor={BOARD_THEMES[boardTheme].dark}
               lightSquareColor={BOARD_THEMES[boardTheme].light}
               boardScale={boardScale}
+              maxBoardPx={boardWidth}
               onMove={onMakeMove}
               onDrawChange={(arrows, highlights) => onSetDrawing(arrows, highlights)}
               isCoach={isCoach}
@@ -1596,6 +1628,11 @@ export default function ClassroomShell({
           }
           style={{
             height: layoutPreset === 'theater' ? undefined : (typeof window !== 'undefined' && window.innerWidth < 1024 ? '230px' : undefined),
+            // Theater mode: the floating video must not sit on top of the open side panel (it used to
+            // cover the chat input). Park it just left of the panel on desktop.
+            ...(layoutPreset === 'theater' && theaterSidebarOpen && typeof window !== 'undefined' && window.innerWidth >= 1024
+              ? { right: sidebarWidth + 32 }
+              : {}),
           }}
         >
           {layoutPreset === 'theater' && (
@@ -1772,6 +1809,8 @@ export default function ClassroomShell({
               <ClassroomChat
                 messages={messages}
                 onSendMessage={onSendMessage}
+                onRetryMessage={onRetryMessage}
+                connectionState={connectionState}
                 currentUserId={userId}
                 currentUserRole={role}
                 participants={participants}

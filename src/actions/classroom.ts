@@ -29,6 +29,7 @@ import {
   endClassroomSession,
 } from '@/lib/classroom-v2/server';
 import {
+  type ChatMessage,
   type UserRole,
   type CanonicalPuzzleState,
   type CanonicalCurriculumState,
@@ -37,24 +38,15 @@ import {
   type StudentBoardColorPermission,
 } from '@/lib/classroom-v2/types';
 import { checkProcessedMutation, recordProcessedMutation } from '@/lib/classroom-v2/idempotency';
+import { assertClassroomAccess } from '@/lib/classroom-v2/access';
+import { parseChatRow } from '@/lib/classroom-v2/chat';
 
-/**
- * SECURITY: is the caller the class's coach, an enrolled student, or an admin?
- * Mirrors the authorization in src/app/classroom/[classId]/page.tsx.
- */
-async function isClassMember(
-  _admin: ReturnType<typeof createSupabaseAdmin>,
-  classId: string,
-  auth: { userId: string; userRole: UserRole }
-): Promise<boolean> {
-  const { isUserClassMember } = await import('@/lib/classes/membership');
-  return isUserClassMember(auth.userId, auth.userRole.toUpperCase() as 'ADMIN' | 'COACH' | 'STUDENT', classId);
-}
+type AuthContext = { userId: string; userRole: UserRole };
 
 /**
  * Helper to resolve authenticated user and sanitized role.
  */
-async function getAuthContext(): Promise<{ userId: string; userRole: UserRole } | null> {
+async function getAuthContext(): Promise<AuthContext | null> {
   const user = await getCurrentUser();
   if (!user) return null;
   const rawRole = (user.role || 'student').toLowerCase();
@@ -62,18 +54,35 @@ async function getAuthContext(): Promise<{ userId: string; userRole: UserRole } 
   return { userId: user.id, userRole };
 }
 
+type Guarded =
+  | { ok: true; auth: AuthContext; classId: string; sessionId: string }
+  | { ok: false; result: { success: false; error: string } };
+
+/**
+ * SECURITY: authenticate the caller AND prove they belong to the class that owns
+ * this session (assigned coach, enrolled student, or admin). Every classroom action
+ * goes through here before it reads or changes anything.
+ */
+async function guard(target: { sessionId?: string; classId?: string }): Promise<Guarded> {
+  const auth = await getAuthContext();
+  if (!auth) return { ok: false, result: { success: false, error: 'Unauthorized' } };
+  const access = await assertClassroomAccess(auth, target);
+  if (!access.ok) return { ok: false, result: { success: false, error: access.error } };
+  return { ok: true, auth, classId: access.classId, sessionId: access.sessionId };
+}
+
 export async function getCanonicalClassroomSnapshotAction(
   classId: string,
   sessionId: string
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
+  const g = await guard({ sessionId, classId });
+  if (!g.ok) return g.result;
   try {
     const snapshot = await getCanonicalClassroomSnapshot(
-      classId,
-      sessionId,
-      auth.userId,
-      auth.userRole
+      g.classId,
+      g.sessionId,
+      g.auth.userId,
+      g.auth.userRole
     );
     return { success: true, data: snapshot };
   } catch (err: any) {
@@ -85,27 +94,30 @@ export async function mutateClassroomMoveAction(
   sessionId: string,
   moveInput: { from: string; to: string; promotion?: string } | string,
   expectedVersion?: number,
-  mutationId?: string
+  mutationId?: string,
+  expectedFen?: string
 ) {
+  // SECURITY: authenticate and authorize BEFORE consulting the idempotency cache.
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
+
   if (mutationId) {
     const cached = await checkProcessedMutation(mutationId);
     if (cached) return cached;
   }
 
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
-
   const res = await mutateClassroomMove(
-    sessionId,
-    auth.userId,
-    auth.userRole,
+    g.sessionId,
+    g.auth.userId,
+    g.auth.userRole,
     moveInput,
     expectedVersion,
-    mutationId
+    mutationId,
+    expectedFen
   );
 
   if (mutationId && res.success) {
-    await recordProcessedMutation(mutationId, res, sessionId, 'move');
+    await recordProcessedMutation(mutationId, res, g.sessionId, 'move');
   }
   return res;
 }
@@ -115,17 +127,17 @@ export async function mutateClassroomUndoAction(
   expectedVersion?: number,
   mutationId?: string
 ) {
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
+
   if (mutationId) {
     const cached = await checkProcessedMutation(mutationId);
     if (cached) return cached;
   }
 
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
-
-  const res = await mutateClassroomUndo(sessionId, auth.userId, auth.userRole, expectedVersion);
+  const res = await mutateClassroomUndo(g.sessionId, g.auth.userId, g.auth.userRole, expectedVersion);
   if (mutationId && res.success) {
-    await recordProcessedMutation(mutationId, res, sessionId, 'undo');
+    await recordProcessedMutation(mutationId, res, g.sessionId, 'undo');
   }
   return res;
 }
@@ -134,9 +146,9 @@ export async function mutateClassroomResetAction(
   sessionId: string,
   expectedVersion?: number
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
-  return mutateClassroomReset(sessionId, auth.userId, auth.userRole, expectedVersion);
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
+  return mutateClassroomReset(g.sessionId, g.auth.userId, g.auth.userRole, expectedVersion);
 }
 
 export async function mutateClassroomLockAction(
@@ -144,9 +156,9 @@ export async function mutateClassroomLockAction(
   isLocked: boolean,
   expectedVersion?: number
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
-  return mutateClassroomLock(sessionId, auth.userId, auth.userRole, isLocked, expectedVersion);
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
+  return mutateClassroomLock(g.sessionId, g.auth.userId, g.auth.userRole, isLocked, expectedVersion);
 }
 
 export async function mutateClassroomFreeMoveAction(
@@ -154,9 +166,9 @@ export async function mutateClassroomFreeMoveAction(
   allow: boolean,
   expectedVersion?: number
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
-  return mutateClassroomFreeMove(sessionId, auth.userId, auth.userRole, allow, expectedVersion);
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
+  return mutateClassroomFreeMove(g.sessionId, g.auth.userId, g.auth.userRole, allow, expectedVersion);
 }
 
 export async function mutateClassroomPermissionAction(
@@ -165,12 +177,12 @@ export async function mutateClassroomPermissionAction(
   enable: boolean | StudentBoardColorPermission,
   expectedVersion?: number
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
   return mutateClassroomPermission(
-    sessionId,
-    auth.userId,
-    auth.userRole,
+    g.sessionId,
+    g.auth.userId,
+    g.auth.userRole,
     targetStudentId,
     enable,
     expectedVersion
@@ -183,17 +195,17 @@ export async function mutateClassroomLoadPuzzleAction(
   expectedVersion?: number,
   mutationId?: string
 ) {
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
+
   if (mutationId) {
     const cached = await checkProcessedMutation(mutationId);
     if (cached) return cached;
   }
 
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
-
-  const res = await mutateClassroomLoadPuzzle(sessionId, auth.userId, auth.userRole, puzzle, expectedVersion);
+  const res = await mutateClassroomLoadPuzzle(g.sessionId, g.auth.userId, g.auth.userRole, puzzle, expectedVersion);
   if (mutationId && res.success) {
-    await recordProcessedMutation(mutationId, res, sessionId, 'load_puzzle');
+    await recordProcessedMutation(mutationId, res, g.sessionId, 'load_puzzle');
   }
   return res;
 }
@@ -202,9 +214,9 @@ export async function mutateClassroomRevealPuzzleSolutionAction(
   sessionId: string,
   expectedVersion?: number
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
-  return mutateClassroomRevealPuzzleSolution(sessionId, auth.userId, auth.userRole, expectedVersion);
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
+  return mutateClassroomRevealPuzzleSolution(g.sessionId, g.auth.userId, g.auth.userRole, expectedVersion);
 }
 
 export async function mutateClassroomNextPuzzleAction(
@@ -212,9 +224,9 @@ export async function mutateClassroomNextPuzzleAction(
   puzzle: CanonicalPuzzleState,
   expectedVersion?: number
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
-  return mutateClassroomNextPuzzle(sessionId, auth.userId, auth.userRole, puzzle, expectedVersion);
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
+  return mutateClassroomNextPuzzle(g.sessionId, g.auth.userId, g.auth.userRole, puzzle, expectedVersion);
 }
 
 export async function mutateClassroomSubmitPuzzleResultAction(
@@ -223,12 +235,12 @@ export async function mutateClassroomSubmitPuzzleResultAction(
   solved: boolean,
   attempts: number
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
   return mutateClassroomSubmitPuzzleResult(
-    sessionId,
-    auth.userId,
-    auth.userRole,
+    g.sessionId,
+    g.auth.userId,
+    g.auth.userRole,
     puzzleId,
     solved,
     attempts
@@ -241,12 +253,12 @@ export async function mutateClassroomLoadGameAction(
   gameTitle?: string,
   expectedVersion?: number
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
   return mutateClassroomLoadGame(
-    sessionId,
-    auth.userId,
-    auth.userRole,
+    g.sessionId,
+    g.auth.userId,
+    g.auth.userRole,
     pgnText,
     gameTitle,
     expectedVersion
@@ -258,12 +270,12 @@ export async function mutateClassroomLoadCurriculumAction(
   curriculum: CanonicalCurriculumState,
   expectedVersion?: number
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
   return mutateClassroomLoadCurriculum(
-    sessionId,
-    auth.userId,
-    auth.userRole,
+    g.sessionId,
+    g.auth.userId,
+    g.auth.userRole,
     curriculum,
     expectedVersion
   );
@@ -274,12 +286,12 @@ export async function mutateClassroomNavigateMoveAction(
   targetMoveIndex: number,
   expectedVersion?: number
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
   return mutateClassroomNavigateMove(
-    sessionId,
-    auth.userId,
-    auth.userRole,
+    g.sessionId,
+    g.auth.userId,
+    g.auth.userRole,
     targetMoveIndex,
     expectedVersion
   );
@@ -291,12 +303,12 @@ export async function mutateClassroomSetDrawingAction(
   highlights: BoardHighlight[],
   expectedVersion?: number
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
   return mutateClassroomSetDrawing(
-    sessionId,
-    auth.userId,
-    auth.userRole,
+    g.sessionId,
+    g.auth.userId,
+    g.auth.userRole,
     arrows,
     highlights,
     expectedVersion
@@ -312,18 +324,18 @@ export async function mutateClassroomStartQuizAction(
   expectedVersion?: number,
   mutationId?: string
 ) {
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
+
   if (mutationId) {
     const cached = await checkProcessedMutation(mutationId);
     if (cached) return cached;
   }
 
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
-
   const res = await mutateClassroomStartQuiz(
-    sessionId,
-    auth.userId,
-    auth.userRole,
+    g.sessionId,
+    g.auth.userId,
+    g.auth.userRole,
     question,
     options,
     correctIndex,
@@ -332,7 +344,7 @@ export async function mutateClassroomStartQuizAction(
   );
 
   if (mutationId && res.success) {
-    await recordProcessedMutation(mutationId, res, sessionId, 'start_quiz');
+    await recordProcessedMutation(mutationId, res, g.sessionId, 'start_quiz');
   }
   return res;
 }
@@ -341,18 +353,18 @@ export async function mutateClassroomCloseQuizAction(
   sessionId: string,
   expectedVersion?: number
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
-  return mutateClassroomCloseQuiz(sessionId, auth.userId, auth.userRole, expectedVersion);
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
+  return mutateClassroomCloseQuiz(g.sessionId, g.auth.userId, g.auth.userRole, expectedVersion);
 }
 
 export async function mutateClassroomRevealQuizAction(
   sessionId: string,
   expectedVersion?: number
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
-  return mutateClassroomRevealQuiz(sessionId, auth.userId, auth.userRole, expectedVersion);
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
+  return mutateClassroomRevealQuiz(g.sessionId, g.auth.userId, g.auth.userRole, expectedVersion);
 }
 
 export async function mutateClassroomSubmitQuizAnswerAction(
@@ -360,12 +372,12 @@ export async function mutateClassroomSubmitQuizAnswerAction(
   quizId: string,
   selectedOptionIndex: number
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
   return mutateClassroomSubmitQuizAnswer(
-    sessionId,
-    auth.userId,
-    auth.userRole,
+    g.sessionId,
+    g.auth.userId,
+    g.auth.userRole,
     quizId,
     selectedOptionIndex
   );
@@ -379,10 +391,12 @@ export async function mutateClassroomSubmitResponseAction(
 ) {
   const user = await getCurrentUser();
   if (!user) return { success: false, error: 'Unauthorized' };
+  const g = await guard({ sessionId, classId });
+  if (!g.ok) return g.result;
   const userName = `${user.firstName || ''} ${user.lastName || ''}`.trim() || 'Student';
   return mutateClassroomSubmitResponse(
-    sessionId,
-    classId,
+    g.sessionId,
+    g.classId,
     user.id,
     userName,
     prompt,
@@ -395,23 +409,25 @@ export async function mutateClassroomSendChatAction(
   sessionId: string,
   message: string,
   isPrivate = false,
-  recipientId?: string
+  recipientId?: string,
+  clientMessageId?: string
 ) {
   const user = await getCurrentUser();
   if (!user) return { success: false, error: 'Unauthorized' };
-  const rawRole = (user.role || 'student').toLowerCase();
-  const userRole: UserRole = rawRole === 'admin' || rawRole === 'coach' ? rawRole : 'student';
+  const g = await guard({ sessionId, classId });
+  if (!g.ok) return g.result;
   const senderName = `${user.firstName || ''} ${user.lastName || ''}`.trim() || 'Participant';
 
   return mutateClassroomSendChat(
-    classId,
-    sessionId,
-    user.id,
+    g.classId,
+    g.sessionId,
+    g.auth.userId,
     senderName,
-    userRole,
+    g.auth.userRole,
     message,
     isPrivate,
-    recipientId
+    recipientId,
+    clientMessageId
   );
 }
 
@@ -422,12 +438,12 @@ export async function mutateClassroomCreateBookmarkAction(
   moveIndex: number,
   note: string
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
+  const g = await guard({ sessionId, classId });
+  if (!g.ok) return g.result;
   return mutateClassroomCreateBookmark(
-    classId,
-    sessionId,
-    auth.userId,
+    g.classId,
+    g.sessionId,
+    g.auth.userId,
     fen,
     moveIndex,
     note
@@ -438,21 +454,21 @@ export async function mutateClassroomRaiseHandAction(
   sessionId: string,
   raised: boolean
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
-  return mutateClassroomRaiseHand(sessionId, auth.userId, raised);
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
+  return mutateClassroomRaiseHand(g.sessionId, g.auth.userId, raised);
 }
 
 export async function mutateClassroomLowerStudentHandAction(
   sessionId: string,
   targetStudentId: string
 ) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
-  if (auth.userRole !== 'coach' && auth.userRole !== 'admin') {
+  const g = await guard({ sessionId });
+  if (!g.ok) return g.result;
+  if (g.auth.userRole !== 'coach' && g.auth.userRole !== 'admin') {
     return { success: false, error: 'Only coach or admin can lower student hands.' };
   }
-  return mutateClassroomRaiseHand(sessionId, targetStudentId, false);
+  return mutateClassroomRaiseHand(g.sessionId, targetStudentId, false);
 }
 
 
@@ -466,10 +482,10 @@ export async function endClassroomSessionAction(
   recordingUrl?: string,
   homeworkChapterId?: string
 ) {
-  // SECURITY: authenticate before consulting the idempotency cache, so a known
-  // mutation id can never return a cached result to an unauthenticated caller.
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
+  // SECURITY: authenticate and authorize before consulting the idempotency cache, so a
+  // known mutation id can never return a cached result to an unauthorized caller.
+  const g = await guard({ sessionId, classId });
+  if (!g.ok) return g.result;
 
   if (mutationId) {
     const cached = await checkProcessedMutation(mutationId);
@@ -477,10 +493,10 @@ export async function endClassroomSessionAction(
   }
 
   const res = await endClassroomSession(
-    classId,
-    sessionId,
-    auth.userId,
-    auth.userRole,
+    g.classId,
+    g.sessionId,
+    g.auth.userId,
+    g.auth.userRole,
     attendanceRecords,
     reviewNotes,
     actualDurationMinutes,
@@ -488,49 +504,35 @@ export async function endClassroomSessionAction(
     homeworkChapterId
   );
   if (mutationId && res.success) {
-    await recordProcessedMutation(mutationId, res, sessionId, 'end_class');
+    await recordProcessedMutation(mutationId, res, g.sessionId, 'end_class');
   }
   return res;
 }
 
 export async function getClassroomChatHistoryAction(classId: string) {
-  const auth = await getAuthContext();
-  if (!auth) return { success: false, error: 'Unauthorized' };
+  // SECURITY: only the class's coach, enrolled students and admins may read its chat.
+  const g = await guard({ classId });
+  if (!g.ok) return g.result;
   try {
     const admin = createSupabaseAdmin();
-    // SECURITY: only the class's coach, enrolled students and admins may read its chat.
-    if (!(await isClassMember(admin, classId, auth))) {
-      return { success: false, error: 'Unauthorized' };
-    }
     const { data, error } = await admin
       .from('classroom_chat')
       .select('*')
-      .eq('class_id', classId)
+      .eq('class_id', g.classId)
       .order('created_at', { ascending: true })
       .limit(150);
 
     if (error) throw error;
 
-    // SECURITY: students only see private messages they sent or received.
-    const visibleRows = (data || []).filter((row: any) => {
-      if (auth.userRole !== 'student') return true;
-      const text = String(row.message || '');
-      const m = /^\[PRIVATE:([^\]]+)\]/.exec(text);
-      const isPrivate = !!m || row.is_private === true;
-      if (!isPrivate) return true;
-      const recipient = m ? m[1] : row.recipient_id;
-      return row.sender_id === auth.userId || recipient === auth.userId;
-    });
-
-    const messages = visibleRows.map((row: any) => ({
-      id: row.id,
-      senderId: row.sender_id,
-      senderName: row.sender_name || 'Participant',
-      senderRole: row.sender_role || 'student',
-      message: row.message,
-      isPrivate: false,
-      timestamp: row.created_at,
-    }));
+    // SECURITY: students only ever receive private messages they sent or were sent.
+    // Coaches/admins of the class see the whole conversation.
+    const messages = (data || [])
+      .map((row: any) => parseChatRow(row, g.sessionId))
+      .filter((m: ChatMessage) => {
+        if (!m.isPrivate) return true;
+        if (g.auth.userRole !== 'student') return true;
+        return m.senderId === g.auth.userId || m.recipientId === g.auth.userId;
+      });
 
     return { success: true, messages };
   } catch (err: any) {

@@ -200,13 +200,22 @@ export async function endZoomMeetingAction(classId: string, meetingNumber?: stri
       return { success: false, error: { message: 'Only coaches or admins can end the class.' } };
     }
 
+    // SECURITY: a coach may only end THEIR OWN class's meeting (admins: any class).
+    const { isUserClassMember } = await import('@/lib/classes/membership');
+    if (!(await isUserClassMember(user.id, userRole.toUpperCase() as 'ADMIN' | 'COACH', classId))) {
+      return { success: false, error: { message: 'You do not have access to this class.' } };
+    }
+
     const { data: cls } = await admin
       .from('classes')
       .select('zoom_meeting_id, zoom_join_url')
       .eq('id', classId)
       .maybeSingle();
 
-    const meetingIdToUse = meetingNumber || cls?.zoom_meeting_id || (cls?.zoom_join_url || '').match(/\/j\/(\d+)/)?.[1] || '';
+    // SECURITY: the meeting to end always comes from the class record. A meeting number supplied
+    // by the browser is never trusted (it would let a coach end any other class's meeting).
+    const meetingIdToUse = cls?.zoom_meeting_id || (cls?.zoom_join_url || '').match(/\/j\/(\d+)/)?.[1] || '';
+    void meetingNumber; // kept for call compatibility; intentionally ignored
 
     // Call Zoom API to end meeting
     const endRes = await zoomService.endZoomMeeting(meetingIdToUse);
@@ -254,6 +263,12 @@ export async function toggleZoomCloudRecordingAction(classId: string, action: 's
     const userRole = (dbUser?.role || '').toLowerCase();
     if (userRole !== 'admin' && userRole !== 'coach') {
       return { success: false, error: { message: 'Only coaches or admins can control recording.' } };
+    }
+
+    // SECURITY: only the class's own coach (or an admin) may control its recording.
+    const { isUserClassMember } = await import('@/lib/classes/membership');
+    if (!(await isUserClassMember(user.id, userRole.toUpperCase() as 'ADMIN' | 'COACH', classId))) {
+      return { success: false, error: { message: 'You do not have access to this class.' } };
     }
 
     const { data: cls } = await admin

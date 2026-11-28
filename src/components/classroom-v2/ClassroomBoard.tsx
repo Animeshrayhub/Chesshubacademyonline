@@ -83,6 +83,8 @@ interface ClassroomBoardProps {
   onDrawChange?: (arrows: BoardArrow[], highlights: BoardHighlight[]) => void;
   className?: string;
   boardScale?: number;
+  /** Largest board (px) that fits the space the shell measured; the board never grows past it. */
+  maxBoardPx?: number;
   isCoach?: boolean;
   activeDrawColor?: string;
   studentShowcaseMode?: boolean;
@@ -108,6 +110,7 @@ export default function ClassroomBoard({
   onDrawChange,
   className = '',
   boardScale = 1,
+  maxBoardPx,
   isCoach = false,
   activeDrawColor = '#10b981',
   studentShowcaseMode = false,
@@ -752,7 +755,9 @@ export default function ClassroomBoard({
     [isDraggable, allowedColor, fen, allowIllegalMoves, isQuestionAnswerMode]
   );
 
-  const maxBoardDimension = Math.round(620 * (boardScale || 1));
+  const scaledMax = Math.round(620 * (boardScale || 1));
+  const maxBoardDimension =
+    typeof maxBoardPx === 'number' && maxBoardPx > 0 ? Math.min(scaledMax, Math.floor(maxBoardPx)) : scaledMax;
 
   const currentSideToMove = (fen.split(' ')[1] as 'w' | 'b') || 'w';
   const isMyTurn =
@@ -857,45 +862,6 @@ export default function ClassroomBoard({
 
   return (
     <div className={`relative flex items-center justify-center select-none w-full h-full min-h-0 ${className}`}>
-      {/* Board Locked Overlay Banner */}
-      {isLocked && (
-        <div className="absolute top-3 left-3 z-20 px-3 py-1 bg-rose-600/90 backdrop-blur-md text-white font-extrabold text-xs rounded-xl shadow-lg border border-rose-500 flex items-center gap-1.5 animate-pulse">
-          <span>🔒</span>
-          <span>Board Locked by Coach</span>
-        </div>
-      )}
-
-      {/* Student Color Assignment Overlay Badge */}
-      {!isLocked && (allowedColor === 'white' || allowedColor === 'black') && (
-        <div className="absolute top-3 left-3 z-20 px-3 py-1 bg-slate-900/90 backdrop-blur-md text-white font-extrabold text-xs rounded-xl shadow-lg border border-slate-750 flex items-center gap-1.5 animate-in fade-in">
-          <span>{allowedColor === 'white' ? '⚪' : '⚫'}</span>
-          <span>{allowedColor === 'white' ? 'You play White' : 'You play Black'}</span>
-        </div>
-      )}
-
-      {/* Turn Indicator Banner */}
-      {!isLocked && (
-        <div className="absolute top-3 right-3 z-20 px-2.5 py-1 bg-slate-900/90 backdrop-blur-md text-xs font-extrabold rounded-xl border border-slate-750 shadow-lg flex items-center gap-1.5">
-          <span className={`w-2 h-2 rounded-full ${isMyTurn ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
-          <span className={isMyTurn ? 'text-emerald-300' : 'text-slate-400'}>
-            {currentSideToMove === 'w' ? '⚪ White\'s Turn' : '⚫ Black\'s Turn'}
-            {allowedColor !== 'both' && (isMyTurn ? ' (Your Turn)' : ' (Opponent)')}
-          </span>
-          {checkStatus === 'checkmate' && (
-            <span className="px-1.5 py-0.5 rounded-md bg-rose-600/95 text-white font-black text-[10px] animate-pulse border border-rose-400/60 shadow-sm flex items-center gap-0.5">
-              <span>👑</span>
-              <span>Checkmate</span>
-            </span>
-          )}
-          {checkStatus === 'check' && (
-            <span className="px-1.5 py-0.5 rounded-md bg-amber-500/95 text-slate-950 font-black text-[10px] animate-pulse border border-amber-300 shadow-sm flex items-center gap-0.5">
-              <span>⚠️</span>
-              <span>Check</span>
-            </span>
-          )}
-        </div>
-      )}
-
       {/* Student Showcase Mode Banner */}
       {studentShowcaseMode && (
         <div className="absolute top-12 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1 bg-gradient-to-r from-violet-600 to-indigo-600 text-white font-black text-xs rounded-xl shadow-xl border border-indigo-400/60 flex items-center gap-1.5 animate-in fade-in slide-in-from-top-1 select-none">
@@ -941,6 +907,50 @@ export default function ClassroomBoard({
         className="w-full flex flex-col items-center justify-center min-h-0 relative"
         style={{ maxWidth: `${maxBoardDimension}px` }}
       >
+        {/* Status row: lock / colour / whose turn. In normal flow ABOVE the board column, so it can never
+            sit on top of the board or the player bars, whatever the screen width. */}
+        <div data-testid="board-status-row" className="w-full flex flex-wrap items-center gap-1.5 mb-1">
+          {/* Board Locked Overlay Banner */}
+        {isLocked && (
+          <div className="px-3 py-1 bg-rose-600/90 backdrop-blur-md text-white font-extrabold text-xs rounded-xl shadow-lg border border-rose-500 flex items-center gap-1.5 animate-pulse">
+            <span>🔒</span>
+            <span>Board Locked by Coach</span>
+          </div>
+        )}
+
+          {/* Student Color Assignment Overlay Badge */}
+        {!isLocked && (allowedColor === 'white' || allowedColor === 'black') && (
+          <div className="px-3 py-1 bg-slate-900/90 backdrop-blur-md text-white font-extrabold text-xs rounded-xl shadow-lg border border-slate-750 flex items-center gap-1.5 animate-in fade-in">
+            <span>{allowedColor === 'white' ? '⚪' : '⚫'}</span>
+            <span>{allowedColor === 'white' ? 'You play White' : 'You play Black'}</span>
+          </div>
+        )}
+
+          {/* Turn Indicator Banner */}
+        {!isLocked && (
+          <div className="ml-auto px-2.5 py-1 bg-slate-900/90 backdrop-blur-md text-xs font-extrabold rounded-xl border border-slate-750 shadow-lg flex items-center gap-1.5">
+            <span className={`w-2 h-2 rounded-full ${isMyTurn ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+            <span className={isMyTurn ? 'text-emerald-300' : 'text-slate-400'}>
+              {currentSideToMove === 'w' ? '⚪ White\'s Turn' : '⚫ Black\'s Turn'}
+              {allowedColor !== 'both' && (isMyTurn ? ' (Your Turn)' : ' (Opponent)')}
+            </span>
+            {checkStatus === 'checkmate' && (
+              <span className="px-1.5 py-0.5 rounded-md bg-rose-600/95 text-white font-black text-[10px] animate-pulse border border-rose-400/60 shadow-sm flex items-center gap-0.5">
+                <span>👑</span>
+                <span>Checkmate</span>
+              </span>
+            )}
+            {checkStatus === 'check' && (
+              <span className="px-1.5 py-0.5 rounded-md bg-amber-500/95 text-slate-950 font-black text-[10px] animate-pulse border border-amber-300 shadow-sm flex items-center gap-0.5">
+                <span>⚠️</span>
+                <span>Check</span>
+              </span>
+            )}
+          </div>
+        )}
+
+        </div>
+
         {/* Top Player Material Bar */}
         <div className="w-full flex items-center justify-between px-2.5 py-1 mb-1 rounded-xl bg-slate-900/70 border border-slate-800/80 shadow-md backdrop-blur-xs select-none">
           <div className="flex items-center gap-2">

@@ -35,6 +35,9 @@ import {
 import { logClassroomTimelineEvent } from './timeline';
 import { logClassroomAudit } from './audit';
 import { DEFAULT_INITIAL_FEN } from './constants';
+import { resolveClassCoachUserId } from './access';
+import { isUserClassMember } from '../classes/membership';
+import { CHAT_MAX_LENGTH, encodeChatText, isValidChatMessageId } from './chat';
 
 function getSideToMoveFromFen(fen: string): 'w' | 'b' {
   const parts = (fen || '').trim().split(/\s+/);
@@ -46,37 +49,62 @@ function getSideToMoveFromFen(fen: string): 'w' | 'b' {
  * IMPORTANT: Broadcasts to the exact channel topic that clients subscribe to:
  * `live-session:${sessionId}`.
  */
+let warnedMissingBroadcastConfig = false;
+
+/**
+ * `topicSuffix` addresses a single-recipient topic (`live-session:<id>:u:<userId>`) that only
+ * that user's browser subscribes to — used so private chat is never sent to the whole class.
+ *
+ * Returns whether Supabase accepted the message. Failures are logged (status code only, never
+ * keys) instead of being swallowed, and a transient failure is retried once.
+ */
 export async function broadcastToLiveSession(
   sessionId: string,
-  payload: ClassroomRealtimePayload
-): Promise<void> {
-  try {
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  payload: ClassroomRealtimePayload,
+  topicSuffix?: string
+): Promise<boolean> {
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-    if (supabaseUrl && serviceRoleKey) {
-      await fetch(`${supabaseUrl}/realtime/v1/api/broadcast`, {
+  if (!supabaseUrl || !serviceRoleKey) {
+    if (!warnedMissingBroadcastConfig) {
+      warnedMissingBroadcastConfig = true;
+      console.error(
+        '[Classroom Broadcast] NEXT_PUBLIC_SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is not set: ' +
+          'server-originated realtime events (undo, reset, navigate, lock, puzzles, chat relay) cannot be delivered.'
+      );
+    }
+    return false;
+  }
+
+  // Must match the topic clients subscribe to: supabase.channel('live-session:<id>')
+  const topic = topicSuffix ? `live-session:${sessionId}:${topicSuffix}` : `live-session:${sessionId}`;
+  const body = JSON.stringify({ messages: [{ topic, event: payload.type, payload }] });
+
+  let lastProblem = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(`${supabaseUrl}/realtime/v1/api/broadcast`, {
         method: 'POST',
         headers: {
           apikey: serviceRoleKey,
           Authorization: `Bearer ${serviceRoleKey}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          messages: [
-            {
-              // Supabase Realtime REST API broadcast topic must match client subscription topic: 'live-session:${sessionId}'
-              topic: `live-session:${sessionId}`,
-              event: payload.type,
-              payload,
-            },
-          ],
-        }),
+        body,
+        signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(5000) : undefined,
       });
+      if (res.ok) return true;
+      lastProblem = `HTTP ${res.status}`;
+      // A 4xx (other than 429) will not fix itself — do not retry.
+      if (res.status < 500 && res.status !== 429) break;
+    } catch (err: any) {
+      lastProblem = err?.name === 'TimeoutError' ? 'timeout' : String(err?.message || err);
     }
-  } catch (err) {
-    console.warn('[Classroom V2 Broadcast Notice]', err);
   }
+
+  console.warn(`[Classroom Broadcast] ${payload.type} to ${topicSuffix ? 'user topic' : 'session topic'} failed: ${lastProblem}`);
+  return false;
 }
 
 /**
@@ -143,6 +171,25 @@ function getOverlayState(sessionId: string, currentMovesLength: number) {
     sessionOverlays.set(sessionId, state);
   }
   return state;
+}
+
+/**
+ * Next event version for a session.
+ *
+ * The overlay counter lives in this serverless instance's memory, so a cold start or a
+ * different instance can hold a LOWER number than what clients already have — and clients
+ * silently drop any state update whose version is lower than theirs (undo/reset/navigate/
+ * lock would then "do nothing" for everyone). To stay monotonic across instances the new
+ * version always exceeds the version the acting client had already seen.
+ */
+export function bumpOverlayVersion(overlay: { version: number }, seenVersion?: number): number {
+  const seen =
+    typeof seenVersion === 'number' && Number.isFinite(seenVersion)
+      ? Math.min(Math.max(0, Math.floor(seenVersion)), 1_000_000_000)
+      : 0;
+  const next = Math.max(overlay.version, seen) + 1;
+  overlay.version = next;
+  return next;
 }
 
 /**
@@ -285,12 +332,64 @@ export async function getCanonicalClassroomSnapshot(
   };
 }
 
-// Per-session sequential move queue to prevent race conditions during rapid moves
+/// Per-session sequential move queue: serialises the moves handled by THIS instance.
+// Across instances the compare-and-swap write in executeClassroomMoveInternal is what keeps
+// the board consistent.
 const sessionMoveQueues = new Map<string, Promise<any>>();
-const lastCoachMoveTimestamps = new Map<string, number>();
+
+type MoveMutationResult = {
+  success: boolean;
+  error?: string;
+  snapshot?: ClassroomSnapshot;
+  moveData?: MoveData;
+};
+
+/** Board position without the halfmove/fullmove counters (placement, side to move, castling, en passant). */
+export function fenPosition(fen: string | null | undefined): string {
+  return (fen || '').trim().split(/\s+/).slice(0, 4).join(' ');
+}
+
+export function sameBoardPosition(a: string | null | undefined, b: string | null | undefined): boolean {
+  return fenPosition(a) === fenPosition(b);
+}
 
 /**
- * Server-authoritative move submission with optimistic concurrency and Coach priority.
+ * Tells every participant what the database really holds. Clients apply a peer's move the
+ * instant it is broadcast (before the server has judged it), so when the server refuses a
+ * move the peers who already showed it must be rolled back — otherwise they stay on a
+ * position that does not exist.
+ */
+async function rebroadcastCanonicalBoard(
+  sessionId: string,
+  row: any,
+  seenVersion?: number
+): Promise<void> {
+  const moves: MoveData[] = Array.isArray(row?.moves) ? row.moves : [];
+  const overlay = getOverlayState(sessionId, moves.length);
+  // Must exceed the optimistic version peers adopted for the rejected move (seen + 1).
+  const version = bumpOverlayVersion(overlay, (seenVersion ?? 0) + 1);
+  await broadcastToLiveSession(sessionId, {
+    sessionId,
+    eventId: `resync_${Date.now()}_${version}`,
+    type: 'BOARD_STATE_UPDATED',
+    fen: row?.fen || DEFAULT_INITIAL_FEN,
+    currentMoveIndex: row?.current_move_index ?? moves.length - 1,
+    moves,
+    mode: overlay.puzzle ? 'PUZZLE' : overlay.curriculum ? 'CURRICULUM' : 'NORMAL_GAME',
+    arrows: overlay.arrows || [],
+    highlights: overlay.highlights || [],
+    version,
+    timestamp: new Date().toISOString(),
+  });
+}
+
+/**
+ * Server-authoritative move submission.
+ *
+ * `expectedFen` is the position the player moved FROM. A student's move is refused when the
+ * stored position is no longer that one (somebody else moved first), which is exact, needs no
+ * server memory, and works across serverless instances. The coach is not subject to this check
+ * (the coach always has priority) but their move must still be legal on the stored position.
  */
 export async function mutateClassroomMove(
   sessionId: string,
@@ -298,13 +397,9 @@ export async function mutateClassroomMove(
   userRole: UserRole,
   moveInput: { from: string; to: string; promotion?: string } | string,
   expectedVersion?: number,
-  mutationId?: string
-): Promise<{
-  success: boolean;
-  error?: string;
-  snapshot?: ClassroomSnapshot;
-  moveData?: MoveData;
-}> {
+  mutationId?: string,
+  expectedFen?: string
+): Promise<MoveMutationResult> {
   const previousQueue = sessionMoveQueues.get(sessionId) || Promise.resolve();
   let release: () => void;
   const nextQueue = new Promise<void>((resolve) => {
@@ -314,9 +409,18 @@ export async function mutateClassroomMove(
 
   try {
     await previousQueue;
-    return await executeClassroomMoveInternal(sessionId, userId, userRole, moveInput, expectedVersion, mutationId);
+    return await executeClassroomMoveInternal(
+      sessionId,
+      userId,
+      userRole,
+      moveInput,
+      expectedVersion,
+      mutationId,
+      expectedFen
+    );
   } finally {
     release!();
+    if (sessionMoveQueues.get(sessionId) === nextQueue) sessionMoveQueues.delete(sessionId);
   }
 }
 
@@ -326,25 +430,10 @@ async function executeClassroomMoveInternal(
   userRole: UserRole,
   moveInput: { from: string; to: string; promotion?: string } | string,
   expectedVersion?: number,
-  mutationId?: string
-): Promise<{
-  success: boolean;
-  error?: string;
-  snapshot?: ClassroomSnapshot;
-  moveData?: MoveData;
-}> {
+  mutationId?: string,
+  expectedFen?: string
+): Promise<MoveMutationResult> {
   const isCoach = userRole === 'coach' || userRole === 'admin';
-  if (isCoach) {
-    lastCoachMoveTimestamps.set(sessionId, Date.now());
-  } else {
-    const lastCoachMove = lastCoachMoveTimestamps.get(sessionId) || 0;
-    if (Date.now() - lastCoachMove < 600) {
-      return {
-        success: false,
-        error: 'Coach has priority: A move was just played by the Coach.',
-      };
-    }
-  }
 
   const admin = createSupabaseAdmin();
   const boardRow = await ensureBoardStateRow(admin, sessionId);
@@ -353,9 +442,14 @@ async function executeClassroomMoveInternal(
     return { success: false, error: 'Active live session board state not found.' };
   }
 
+  /** Refuse the move AND put every participant back on the stored position. */
+  const reject = async (error: string, row: any = boardRow): Promise<MoveMutationResult> => {
+    await rebroadcastCanonicalBoard(sessionId, row, expectedVersion);
+    return { success: false, error };
+  };
+
   const currentMoves: MoveData[] = Array.isArray(boardRow.moves) ? boardRow.moves : [];
   const overlay = getOverlayState(sessionId, currentMoves.length);
-  const currentVersion = Math.max(overlay.version, currentMoves.length + 1);
   const currentFen = boardRow.fen || DEFAULT_INITIAL_FEN;
   const allowIllegalMoves = boardRow.allow_illegal_moves || false;
 
@@ -382,33 +476,28 @@ async function executeClassroomMoveInternal(
       metadata: { reason: 'Student attempted move without board control permission' },
     });
 
-    return {
-      success: false,
-      error: 'Permission Denied: You do not have permission to move the board.',
-    };
+    return reject('Permission Denied: You do not have permission to move the board.');
   }
 
-  // 2. Concurrency check: Coach always has priority. For students, ensure board hasn't progressed past expected move.
+  // 2. Concurrency check (students): the board must still be in the position they moved from.
   if (!isCoach) {
-    if (expectedVersion !== undefined && (expectedVersion < currentVersion || expectedVersion <= currentMoves.length)) {
-      return {
-        success: false,
-        error: 'State conflict: A new move was made on the board. Resynchronizing…',
-      };
+    const stale =
+      typeof expectedFen === 'string' && expectedFen.trim()
+        ? !sameBoardPosition(expectedFen, currentFen)
+        : expectedVersion !== undefined && expectedVersion <= currentMoves.length;
+    if (stale) {
+      return reject('State conflict: A new move was made on the board. Resynchronizing…');
     }
   }
 
   // 3. Validate chess move server-side using chess.js
   const validation = validateChessMove(currentFen, moveInput, allowIllegalMoves);
   if (!validation.valid || !validation.newFen) {
-    return {
-      success: false,
-      error: validation.error || 'Illegal chess move according to FIDE rules.',
-    };
+    return reject(validation.error || 'Illegal chess move according to FIDE rules.');
   }
 
   // 3b. Verify piece color permission for student (white only, black only, or both)
-  if (userRole !== 'coach' && userRole !== 'admin') {
+  if (!isCoach) {
     const studentColorPerm = studentPermissions[userId] || 'both';
     const moveColor = validation.color; // 'w' | 'b'
 
@@ -421,10 +510,7 @@ async function executeClassroomMoveInternal(
         action: 'UNAUTHORIZED_ATTEMPT_BLOCKED',
         metadata: { reason: 'Student permitted to play White only attempted Black move' },
       });
-      return {
-        success: false,
-        error: 'Permission Denied: You are only permitted to play White.',
-      };
+      return reject('Permission Denied: You are only permitted to play White.');
     }
 
     if (studentColorPerm === 'black' && moveColor !== 'b') {
@@ -436,15 +522,11 @@ async function executeClassroomMoveInternal(
         action: 'UNAUTHORIZED_ATTEMPT_BLOCKED',
         metadata: { reason: 'Student permitted to play Black only attempted White move' },
       });
-      return {
-        success: false,
-        error: 'Permission Denied: You are only permitted to play Black.',
-      };
+      return reject('Permission Denied: You are only permitted to play Black.');
     }
   }
 
-  const nextVersion = currentVersion + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, Math.max(expectedVersion ?? 0, currentMoves.length + 1));
 
   const boardRowMoveIndex = boardRow.current_move_index ?? (currentMoves.length - 1);
   const isHistoricalBranch = boardRowMoveIndex >= -1 && boardRowMoveIndex < currentMoves.length - 1;
@@ -469,8 +551,10 @@ async function executeClassroomMoveInternal(
 
   const updatedMoves = [...baseMoves, newMoveData];
 
-  // 4. Update Database atomically
-  const { error: updateErr } = await admin
+  // 4. Update the database with a compare-and-swap: the write only lands if the row still holds
+  //    the position/index we validated against. Two serverless instances (or a coach and a
+  //    student) racing on the same position can therefore never both win.
+  let write = admin
     .from('live_session_board_state')
     .update({
       fen: validation.newFen,
@@ -480,9 +564,21 @@ async function executeClassroomMoveInternal(
       updated_at: new Date().toISOString(),
     })
     .eq('session_id', sessionId);
+  if (typeof boardRow.fen === 'string' && boardRow.fen) write = write.eq('fen', boardRow.fen);
+  if (typeof boardRow.current_move_index === 'number') {
+    write = write.eq('current_move_index', boardRow.current_move_index);
+  }
+  const { data: written, error: updateErr } = await write.select('session_id');
 
   if (updateErr) {
+    await rebroadcastCanonicalBoard(sessionId, boardRow, expectedVersion);
     return { success: false, error: updateErr.message };
+  }
+
+  if (!written || written.length === 0) {
+    // Someone else changed the board between our read and our write: show the winner's position.
+    const latest = (await ensureBoardStateRow(admin, sessionId)) || boardRow;
+    return reject('State conflict: A new move was made on the board. Resynchronizing…', latest);
   }
 
   // Clear arrows upon move
@@ -535,8 +631,7 @@ export async function mutateClassroomUndo(
   const newFen = nextMoveIndex >= 0 ? updatedMoves[nextMoveIndex].fenAfter : DEFAULT_INITIAL_FEN;
 
   const overlay = getOverlayState(sessionId, currentMoves.length);
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
 
   const { error } = await admin
     .from('live_session_board_state')
@@ -592,8 +687,7 @@ export async function mutateClassroomReset(
 
   const admin = createSupabaseAdmin();
   const overlay = getOverlayState(sessionId, 0);
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
   overlay.puzzle = null;
   overlay.game = null;
   overlay.curriculum = null;
@@ -655,8 +749,7 @@ export async function mutateClassroomLock(
   const admin = createSupabaseAdmin();
   const boardRow = await ensureBoardStateRow(admin, sessionId);
   const overlay = getOverlayState(sessionId, 0);
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
 
   const { boardControllers: currentControllers, studentPermissions } = parseBoardControllers(
     boardRow?.board_controller_id || ''
@@ -714,8 +807,7 @@ export async function mutateClassroomFreeMove(
   const admin = createSupabaseAdmin();
   await ensureBoardStateRow(admin, sessionId);
   const overlay = getOverlayState(sessionId, 0);
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
 
   const { error } = await admin
     .from('live_session_board_state')
@@ -767,8 +859,7 @@ export async function mutateClassroomPermission(
   const admin = createSupabaseAdmin();
   const boardRow = await ensureBoardStateRow(admin, sessionId);
   const overlay = getOverlayState(sessionId, 0);
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
 
   const { isBoardLocked, boardControllers: currentControllers, studentPermissions: currentPerms } = parseBoardControllers(
     boardRow?.board_controller_id || ''
@@ -847,8 +938,7 @@ export async function mutateClassroomLoadPuzzle(
 
   const admin = createSupabaseAdmin();
   const overlay = getOverlayState(sessionId, 0);
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
   overlay.puzzle = puzzle;
   overlay.curriculum = null;
   overlay.game = null;
@@ -915,8 +1005,7 @@ export async function mutateClassroomRevealPuzzleSolution(
     status: 'solved',
   };
   overlay.puzzle = updatedPuzzle;
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
 
   await broadcastToLiveSession(sessionId, {
     sessionId,
@@ -956,8 +1045,7 @@ export async function mutateClassroomSubmitPuzzleResult(
   attempts: number
 ): Promise<{ success: boolean; error?: string }> {
   const overlay = getOverlayState(sessionId, 0);
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay);
 
   if (solved) {
     await logClassroomAudit({
@@ -1019,8 +1107,7 @@ export async function mutateClassroomLoadGame(
 
   const admin = createSupabaseAdmin();
   const overlay = getOverlayState(sessionId, moves.length);
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
 
   const currentMoveIndex = moves.length > 0 ? moves.length - 1 : -1;
 
@@ -1091,8 +1178,7 @@ export async function mutateClassroomLoadCurriculum(
 
   const admin = createSupabaseAdmin();
   const overlay = getOverlayState(sessionId, 0);
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
   overlay.curriculum = curriculum;
   overlay.puzzle = null;
   overlay.game = null;
@@ -1156,8 +1242,7 @@ export async function mutateClassroomNavigateMove(
   }
 
   const overlay = getOverlayState(sessionId, moves.length);
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
 
   const { error } = await admin
     .from('live_session_board_state')
@@ -1202,8 +1287,7 @@ export async function mutateClassroomSetDrawing(
   const admin = createSupabaseAdmin();
   const boardRow = await ensureBoardStateRow(admin, sessionId);
   const overlay = getOverlayState(sessionId, 0);
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
   overlay.arrows = arrows;
   overlay.highlights = highlights;
 
@@ -1242,8 +1326,7 @@ export async function mutateClassroomStartQuiz(
   }
 
   const overlay = getOverlayState(sessionId, 0);
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
 
   const quizState: ClassroomQuizState = {
     quizId: `quiz_${Date.now()}`,
@@ -1303,8 +1386,7 @@ export async function mutateClassroomCloseQuiz(
     status: 'closed',
   };
   overlay.quiz = updatedQuiz;
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
 
   await broadcastToLiveSession(sessionId, {
     sessionId,
@@ -1339,8 +1421,7 @@ export async function mutateClassroomRevealQuiz(
     status: 'revealed',
   };
   overlay.quiz = updatedQuiz;
-  const nextVersion = overlay.version + 1;
-  overlay.version = nextVersion;
+  const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
 
   await logClassroomAudit({
     classId: sessionId,
@@ -1453,6 +1534,13 @@ export async function mutateClassroomSubmitResponse(
 
 /**
  * Sends a chat message (public or private).
+ *
+ * - The message keeps ONE id everywhere: the id the browser generated is the id stored in
+ *   `classroom_chat`, so the optimistic copy, the direct broadcast, this server broadcast and the
+ *   history reload all merge into a single message instead of showing up two or three times.
+ * - A private message is only ever relayed to its recipient (and the sender's other tabs) on a
+ *   per-user topic — never on the topic every classmate listens to.
+ * - Students can only write privately to their own coach; a coach/admin must name a student.
  */
 export async function mutateClassroomSendChat(
   classId: string,
@@ -1462,47 +1550,97 @@ export async function mutateClassroomSendChat(
   senderRole: UserRole,
   message: string,
   isPrivate = false,
-  recipientId?: string
-): Promise<{ success: boolean; error?: string; data?: ChatMessage }> {
+  recipientId?: string,
+  clientMessageId?: string
+): Promise<{ success: boolean; error?: string; data?: ChatMessage; persisted?: boolean }> {
+  const text = typeof message === 'string' ? message.trim() : '';
+  if (!text) return { success: false, error: 'Message is empty.' };
+  if (text.length > CHAT_MAX_LENGTH) {
+    return { success: false, error: `Message is too long (maximum ${CHAT_MAX_LENGTH} characters).` };
+  }
+
+  // Work out who a private message is for.
+  let resolvedRecipient: string | undefined;
+  if (isPrivate) {
+    const coachUserId = await resolveClassCoachUserId(classId);
+    if (senderRole === 'student') {
+      if (!coachUserId) return { success: false, error: 'This class has no coach to message.' };
+      if (recipientId && recipientId !== coachUserId) {
+        return { success: false, error: 'Students can only send private messages to their coach.' };
+      }
+      resolvedRecipient = coachUserId;
+    } else {
+      if (!recipientId) return { success: false, error: 'Choose a student to send a private message to.' };
+      const isClassCoach = !!coachUserId && recipientId === coachUserId;
+      if (!isClassCoach && !(await isUserClassMember(recipientId, 'STUDENT', classId))) {
+        return { success: false, error: 'That person is not in this class.' };
+      }
+      resolvedRecipient = recipientId;
+    }
+  }
+
   const admin = createSupabaseAdmin();
   const timestamp = new Date().toISOString();
+  const id = isValidChatMessageId(clientMessageId) ? clientMessageId : undefined;
 
-  // Save to verified classroom_chat schema
+  // Save to verified classroom_chat schema (base columns only, so it works on every deployed schema)
   const { data, error } = await admin
     .from('classroom_chat')
     .insert({
+      ...(id ? { id } : {}),
       class_id: classId,
       sender_id: senderId,
       sender_name: senderName,
       sender_role: senderRole,
-      message: isPrivate && recipientId ? `[PRIVATE:${recipientId}] ${message}` : message,
+      message: encodeChatText(text, isPrivate, resolvedRecipient),
       created_at: timestamp,
     })
     .select('*')
     .single();
 
+  let persisted = !error;
+  let row = data;
+  if (error && id && (error as any).code === '23505') {
+    // Same id sent twice (a retry after a slow response): it is already saved — treat as success.
+    persisted = true;
+    const { data: existing } = await admin.from('classroom_chat').select('*').eq('id', id).maybeSingle();
+    row = existing;
+  } else if (error) {
+    console.error('[Classroom Chat] Could not save message:', (error as any).message || error);
+  }
+
   const item: ChatMessage = {
-    id: data?.id || `chat_${Date.now()}`,
+    id: row?.id || id || `chat_${Date.now()}`,
     sessionId,
     senderId,
     senderName,
     senderRole,
-    message,
+    message: text,
     isPrivate,
-    recipientId,
-    createdAt: data?.created_at || timestamp,
+    recipientId: resolvedRecipient,
+    createdAt: row?.created_at || timestamp,
+    status: 'sent',
   };
 
-  await broadcastToLiveSession(sessionId, {
+  const payload = {
     sessionId,
-    eventId: `chat_${Date.now()}`,
-    type: isPrivate ? 'PRIVATE_CHAT_MESSAGE' : 'CHAT_MESSAGE',
+    eventId: `chat_${item.id}`,
+    type: isPrivate ? ('PRIVATE_CHAT_MESSAGE' as const) : ('CHAT_MESSAGE' as const),
     message: item,
     version: 0,
     timestamp,
-  });
+  };
 
-  return { success: true, data: item };
+  if (isPrivate && resolvedRecipient) {
+    await Promise.all([
+      broadcastToLiveSession(sessionId, payload, `u:${resolvedRecipient}`),
+      senderId !== resolvedRecipient ? broadcastToLiveSession(sessionId, payload, `u:${senderId}`) : Promise.resolve(true),
+    ]);
+  } else {
+    await broadcastToLiveSession(sessionId, payload);
+  }
+
+  return { success: true, data: item, persisted };
 }
 
 /**

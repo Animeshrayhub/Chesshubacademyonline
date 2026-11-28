@@ -34,6 +34,8 @@ import {
 import { classroomReducer } from '@/lib/classroom-v2/reducer';
 import { DEFAULT_INITIAL_FEN } from '@/lib/classroom-v2/constants';
 import { validateChessMove, parsePgnToMoves } from '@/lib/classroom-v2/validation';
+import { evaluateIncomingMove } from '@/lib/classroom-v2/realtimeLogic';
+import { isChatVisibleTo, mergeChatMessages, newChatMessageId } from '@/lib/classroom-v2/chat';
 import {
   canUserMoveBoard,
   getUserAllowedColor,
@@ -116,6 +118,8 @@ export interface ClassroomContextValue {
   onToggleRevealResponses: (reveal: boolean) => Promise<boolean>;
   onEvaluateResponse: (responseId: string, status: 'correct' | 'incorrect' | 'pending') => Promise<boolean>;
   onSendMessage: (message: string, isPrivate: boolean, recipientId?: string) => Promise<boolean>;
+  /** Re-send a message whose delivery failed. */
+  onRetryMessage: (messageId: string) => Promise<boolean>;
   onCreateBookmark: (fen: string, moveIndex: number, note: string) => Promise<boolean>;
   onToggleRaiseHand: (raised: boolean) => Promise<boolean>;
   onCoachLowerHand: (targetStudentId: string) => Promise<boolean>;
@@ -200,8 +204,11 @@ export function ClassroomStateProvider({
   const processedMoveIdsSet = useRef<Set<string>>(new Set());
   const lastActivityTimestampRef = useRef<number>(Date.now());
 
+  // Moves this browser has applied optimistically but the server has not yet confirmed.
+  const pendingMovesRef = useRef(0);
+
   // Mutable callback and prop refs to keep Realtime channel subscription stable
-  const reconcileSnapshotRef = useRef<() => Promise<void>>(() => Promise.resolve());
+  const reconcileSnapshotRef = useRef<(opts?: { force?: boolean }) => Promise<void>>(() => Promise.resolve());
   const userIdRef = useRef(userId);
   userIdRef.current = userId;
   const userNameRef = useRef(userName);
@@ -214,7 +221,7 @@ export function ClassroomStateProvider({
   const clearError = useCallback(() => setErrorMessage(null), []);
 
   // ── Snapshot Reconciliation ───────────────────────────────────────────────
-  const reconcileSnapshot = useCallback(async () => {
+  const reconcileSnapshot = useCallback(async (opts?: { force?: boolean }) => {
     try {
       const res = await getCanonicalClassroomSnapshotAction(classId, sessionId);
       if (res.success && res.data) {
@@ -222,10 +229,14 @@ export function ClassroomStateProvider({
         // 1. Server version is ahead of local version, OR
         // 2. Server move index is at or ahead of local, OR
         // 3. FEN is different (e.g. coach reset board to initial FEN or navigated history)
+        // ...unless this browser has moves the server has not confirmed yet: replacing the
+        // board now would erase a move the player just made. (A rejected move passes `force`.)
+        const hasUnconfirmedLocalMoves = pendingMovesRef.current > 0 && !opts?.force;
         const isServerAheadOrDifferent =
-          res.data.version > localVersionRef.current ||
-          res.data.board.currentMoveIndex >= localCurrentMoveIndexRef.current ||
-          res.data.board.fen !== localFenRef.current;
+          !hasUnconfirmedLocalMoves &&
+          (res.data.version > localVersionRef.current ||
+            res.data.board.currentMoveIndex >= localCurrentMoveIndexRef.current ||
+            res.data.board.fen !== localFenRef.current);
 
         if (isServerAheadOrDifferent) {
           localFenRef.current = res.data.board.fen;
@@ -235,6 +246,9 @@ export function ClassroomStateProvider({
 
           setSnapshot((prev) => ({
             ...res.data!,
+            // These only ever arrive over realtime; the stored snapshot does not know about them.
+            activeQuestion: prev.activeQuestion,
+            areResponsesRevealed: prev.areResponsesRevealed,
             version: Math.max(prev.version, res.data!.version),
           }));
         } else {
@@ -256,19 +270,35 @@ export function ClassroomStateProvider({
     reconcileSnapshotRef.current = reconcileSnapshot;
   }, [reconcileSnapshot]);
 
-  // ── Initial Chat History Fetch ───────────────────────────────────────────
-  useEffect(() => {
+  // ── Chat History (initial load, reconnect catch-up and fallback sync) ────
+  const syncChatHistory = useCallback(async () => {
     if (!classId) return;
-    getClassroomChatHistoryAction(classId).then((res) => {
-      if (res.success && Array.isArray(res.messages)) {
-        setMessages((prev) => {
-          const existingIds = new Set(prev.map((m) => m.id));
-          const toAdd = res.messages.filter((m: any) => !existingIds.has(m.id));
-          return [...prev, ...toAdd];
-        });
+    try {
+      const res: any = await getClassroomChatHistoryAction(classId);
+      if (res?.success && Array.isArray(res.messages) && res.messages.length > 0) {
+        setMessages((prev) => mergeChatMessages(prev, res.messages as ChatMessage[]));
       }
-    });
+    } catch {
+      /* the periodic sync will try again */
+    }
   }, [classId]);
+  const syncChatHistoryRef = useRef(syncChatHistory);
+  syncChatHistoryRef.current = syncChatHistory;
+
+  useEffect(() => {
+    syncChatHistory();
+  }, [syncChatHistory]);
+
+  /** A chat message arriving over realtime (public topic or this user's private topic). */
+  const handleIncomingChat = useCallback((payload: any) => {
+    const msg: ChatMessage | undefined = payload?.message;
+    if (!msg?.id) return;
+    // Defence in depth: never show a private message that is not ours, even if one reaches the browser.
+    if (!isChatVisibleTo(msg, { userId: userIdRef.current, role: roleRef.current })) return;
+    setMessages((prev) => mergeChatMessages(prev, [{ ...msg, status: 'sent' }]));
+  }, []);
+  const handleIncomingChatRef = useRef(handleIncomingChat);
+  handleIncomingChatRef.current = handleIncomingChat;
 
   // ── Realtime WebSocket Setup & Connection Resilience ─────────────────────
   useEffect(() => {
@@ -277,15 +307,18 @@ export function ClassroomStateProvider({
     const supabase = createSupabaseClient();
     const channelName = `live-session:${sessionId}`;
     let currentChannel: any = null;
+    // Private chat arrives on a topic only this user subscribes to, never on the shared class topic.
+    let currentUserChannel: any = null;
     let reconnectTimeout: NodeJS.Timeout | null = null;
     let reconnectAttempts = 0;
 
     const initChannel = () => {
       if (!isMounted) return;
-      if (currentChannel) {
+      if (currentChannel || currentUserChannel) {
         try {
           isIntentionalClose = true;
-          supabase.removeChannel(currentChannel);
+          if (currentChannel) supabase.removeChannel(currentChannel);
+          if (currentUserChannel) supabase.removeChannel(currentUserChannel);
         } catch {} finally {
           isIntentionalClose = false;
         }
@@ -383,6 +416,12 @@ export function ClassroomStateProvider({
         const payload = eventPayload?.payload;
         if (!payload) return;
 
+        // Chat: merged by message id so a message is never shown twice, whichever path delivered it first.
+        if (payload.type === 'CHAT_MESSAGE' || payload.type === 'PRIVATE_CHAT_MESSAGE') {
+          handleIncomingChatRef.current(payload);
+          return;
+        }
+
         // Instant direct client board drawing handler (<50ms)
         if (payload.type === 'BOARD_DRAWING') {
           if (payload.senderId !== userIdRef.current) {
@@ -455,8 +494,18 @@ export function ClassroomStateProvider({
             }
           }
 
-          // Discard out-of-order older moves
-          if (payload.currentMoveIndex !== undefined && payload.currentMoveIndex < localCurrentMoveIndexRef.current) {
+          // Never trust a peer's move blindly: it must be the next legal move from the position this
+          // browser is showing. Stale/duplicate ones are dropped; illegal, out-of-turn or conflicting
+          // ones are not shown and trigger a resync to the stored position instead.
+          const decision = evaluateIncomingMove(
+            { fen: localFenRef.current, currentMoveIndex: localCurrentMoveIndexRef.current },
+            payload,
+            Boolean(snapshotRef.current?.board?.allowIllegalMoves)
+          );
+          if (decision.action === 'ignore') return;
+          if (decision.action === 'reject') {
+            console.warn('[Realtime] Not showing a peer move that does not fit this position:', decision.reason);
+            reconcileSnapshotRef.current();
             return;
           }
 
@@ -502,8 +551,8 @@ export function ClassroomStateProvider({
           const isCheck = san.includes('+') || san.includes('#');
           playChessSound(isCheck ? 'check' : isCapture ? 'capture' : 'move');
 
-          // Gap detection: reconcile if the incoming version skips ahead by more than 1
-          if (payload.version && payload.version > priorVersion + 1) {
+          // Gap detection: reconcile if we skipped a move or the incoming version skips ahead by more than 1
+          if (decision.needsReconcile || (payload.version && payload.version > priorVersion + 1)) {
             console.warn('[Realtime Gap] Received version', payload.version, 'while at', priorVersion, '- Reconciling in background');
             reconcileSnapshotRef.current();
           }
@@ -538,15 +587,7 @@ export function ClassroomStateProvider({
         }
 
         // Special handling for secondary real-time entities
-        if (payload.type === 'CHAT_MESSAGE' || payload.type === 'PRIVATE_CHAT_MESSAGE') {
-          const isForMe = !payload.isPrivate || isCoachRef.current || payload.recipientId === userIdRef.current || payload.senderId === userIdRef.current;
-          if (isForMe && payload.message) {
-            setMessages((prev) => {
-              if (prev.some((m) => m.id === payload.message.id)) return prev;
-              return [...prev, payload.message];
-            });
-          }
-        } else if (payload.type === 'REACTION') {
+        if (payload.type === 'REACTION') {
           setReactions((prev) => [
             ...prev.slice(-15),
             { id: `rx_${Date.now()}_${Math.random()}`, emoji: payload.emoji, userName: payload.userName },
@@ -682,6 +723,10 @@ export function ClassroomStateProvider({
             role: roleRef.current,
             onlineAt: new Date().toISOString(),
           });
+          // Catch up on anything missed before we were connected (page load gap) or while the
+          // connection was down (reconnect): the stored board position and the chat history.
+          reconcileSnapshotRef.current();
+          syncChatHistoryRef.current();
         } else if (status === 'TIMED_OUT' || status === 'CHANNEL_ERROR') {
           scheduleReconnect();
         } else if (status === 'CLOSED') {
@@ -693,6 +738,17 @@ export function ClassroomStateProvider({
 
       currentChannel = channel;
       activeChannelRef.current = channel;
+
+      const userChannel = supabase.channel(`${channelName}:u:${userIdRef.current}`);
+      userChannel.on('broadcast', { event: '*' }, (eventPayload: any) => {
+        const p = eventPayload?.payload;
+        if (p?.type === 'PRIVATE_CHAT_MESSAGE' || p?.type === 'CHAT_MESSAGE') {
+          lastActivityTimestampRef.current = Date.now();
+          handleIncomingChatRef.current(p);
+        }
+      });
+      userChannel.subscribe();
+      currentUserChannel = userChannel;
     };
 
     const scheduleReconnect = () => {
@@ -710,11 +766,18 @@ export function ClassroomStateProvider({
     initChannel();
 
     const handleOnline = () => {
-      setConnectionState('reconnecting');
-      reconcileSnapshotRef.current().then(() => setConnectionState('connected'));
-      if (activeChannelRef.current?.state !== 'joined') {
-        scheduleReconnect();
+      // "connected" is only ever reported once the realtime channel itself confirms it.
+      if (activeChannelRef.current?.state === 'joined') {
+        setConnectionState('connected');
+        reconcileSnapshotRef.current();
+      } else {
+        setConnectionState('reconnecting');
+        scheduleReconnect(); // SUBSCRIBED catches up on the board and chat
       }
+    };
+
+    const handleOffline = () => {
+      setConnectionState('disconnected');
     };
 
     const handleFocus = () => {
@@ -725,21 +788,14 @@ export function ClassroomStateProvider({
     };
 
     window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
     window.addEventListener('focus', handleFocus);
 
-    // Periodic background chat sync (every 15 seconds fallback)
+    // Safety net only: realtime delivers chat instantly; this catches anything a dropped
+    // connection missed (the history is merged by message id, so it never duplicates).
     const chatSyncInterval = setInterval(() => {
-      if (!classId) return;
-      getClassroomChatHistoryAction(classId).then((res) => {
-        if (res.success && Array.isArray(res.messages) && res.messages.length > 0) {
-          setMessages((prev) => {
-            const existingIds = new Set(prev.map((m) => m.id));
-            const toAdd = res.messages.filter((m: any) => !existingIds.has(m.id));
-            if (toAdd.length === 0) return prev;
-            return [...prev, ...toAdd];
-          });
-        }
-      }).catch(() => {});
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      syncChatHistoryRef.current();
     }, 15000);
 
     return () => {
@@ -748,10 +804,16 @@ export function ClassroomStateProvider({
       if (reconnectTimeout) clearTimeout(reconnectTimeout);
       clearInterval(chatSyncInterval);
       window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
       window.removeEventListener('focus', handleFocus);
       if (currentChannel) {
         try {
           supabase.removeChannel(currentChannel);
+        } catch {}
+      }
+      if (currentUserChannel) {
+        try {
+          supabase.removeChannel(currentUserChannel);
         } catch {}
       }
       activeChannelRef.current = null;
@@ -937,6 +999,7 @@ export function ClassroomStateProvider({
       const localApplyMs = performance.now() - perfStart;
 
       // Queue Server-Authoritative Persist & Broadcast in sequential background FIFO queue
+      pendingMovesRef.current += 1;
       moveQueueRef.current = moveQueueRef.current.then(async () => {
         const serverReqStart = performance.now();
         try {
@@ -944,8 +1007,12 @@ export function ClassroomStateProvider({
             sessionId,
             { from, to, promotion },
             expectedVersion,
-            mutationId
+            mutationId,
+            // The position this move was played FROM: the server refuses it if somebody else
+            // moved first, instead of guessing from a per-instance counter.
+            currentBoardFen
           );
+          pendingMovesRef.current = Math.max(0, pendingMovesRef.current - 1);
           const serverRoundtripMs = performance.now() - serverReqStart;
 
           if (process.env.NODE_ENV === 'development') {
@@ -963,11 +1030,13 @@ export function ClassroomStateProvider({
           if (!res.success) {
             console.warn('[onMakeMove] Move rejected by server, recovering canonical state:', res.error);
             setErrorMessage(res.error || 'Move rejected by server.');
-            await reconcileSnapshotRef.current();
+            // Forced: the server says our optimistic move is not part of the game.
+            await reconcileSnapshotRef.current({ force: true });
           }
         } catch (err) {
+          pendingMovesRef.current = Math.max(0, pendingMovesRef.current - 1);
           console.error('[onMakeMove] Server mutation error:', err);
-          await reconcileSnapshotRef.current();
+          await reconcileSnapshotRef.current({ force: true });
         }
       });
 
@@ -1436,42 +1505,98 @@ export function ClassroomStateProvider({
     [sessionId, responses]
   );
 
+  const markMessage = useCallback((id: string, patch: Partial<ChatMessage>) => {
+    setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)));
+  }, []);
+
+  /**
+   * Delivers one chat message and reports what really happened.
+   * The same id is used by the optimistic copy, the direct broadcast, the saved row and the
+   * server broadcast, so every path merges into a single message.
+   */
+  const deliverChatMessage = useCallback(
+    async (msg: ChatMessage): Promise<boolean> => {
+      // Public messages also go straight to the class over the open socket for instant delivery.
+      // Private messages are NEVER put on the shared topic — the server relays them only to the
+      // recipient's own topic.
+      if (!msg.isPrivate) {
+        try {
+          activeChannelRef.current?.send({
+            type: 'broadcast',
+            event: 'CHAT_MESSAGE',
+            payload: {
+              type: 'CHAT_MESSAGE',
+              sessionId,
+              eventId: `chat_${msg.id}`,
+              message: { ...msg, status: 'sent' },
+              version: 0,
+              timestamp: msg.createdAt,
+            },
+          });
+        } catch {}
+      }
+
+      try {
+        const res: any = await mutateClassroomSendChatAction(
+          classId,
+          sessionId,
+          msg.message,
+          msg.isPrivate,
+          msg.recipientId,
+          msg.id
+        );
+        if (res?.success) {
+          markMessage(msg.id, {
+            status: 'sent',
+            createdAt: res.data?.createdAt || msg.createdAt,
+            recipientId: res.data?.recipientId ?? msg.recipientId,
+          });
+          return true;
+        }
+        markMessage(msg.id, { status: 'failed' });
+        setErrorMessage(res?.error || 'Message could not be sent.');
+        return false;
+      } catch {
+        markMessage(msg.id, { status: 'failed' });
+        setErrorMessage('Message could not be sent. Check your connection and try again.');
+        return false;
+      }
+    },
+    [classId, sessionId, markMessage]
+  );
+
   const onSendMessage = useCallback(
     async (message: string, isPrivate: boolean, recipientId?: string): Promise<boolean> => {
-      // 1. Optimistically append message locally (0ms)
+      const text = message.trim();
+      if (!text) return false;
+
+      // Show it immediately as "sending"; it becomes "sent" only once the server confirms.
       const optimisticMsg: ChatMessage = {
-        id: `msg_${Date.now()}_${Math.random()}`,
+        id: newChatMessageId(),
         sessionId,
         senderId: userId,
         senderName: userName,
         senderRole: role,
-        message,
+        message: text,
         isPrivate,
         recipientId,
         createdAt: new Date().toISOString(),
+        status: 'sending',
       };
-      setMessages((prev) => [...prev, optimisticMsg]);
-
-      // 2. Direct client broadcast
-      try {
-        activeChannelRef.current?.send({
-          type: 'broadcast',
-          event: isPrivate ? 'PRIVATE_CHAT_MESSAGE' : 'CHAT_MESSAGE',
-          payload: {
-            type: isPrivate ? 'PRIVATE_CHAT_MESSAGE' : 'CHAT_MESSAGE',
-            message: optimisticMsg,
-            isPrivate,
-            recipientId,
-            senderId: userId,
-          },
-        });
-      } catch {}
-
-      // 3. Background persist
-      mutateClassroomSendChatAction(classId, sessionId, message, isPrivate, recipientId).catch(() => {});
-      return true;
+      setMessages((prev) => mergeChatMessages(prev, [optimisticMsg]));
+      return deliverChatMessage(optimisticMsg);
     },
-    [classId, sessionId, userId, userName, role]
+    [sessionId, userId, userName, role, deliverChatMessage]
+  );
+
+  const onRetryMessage = useCallback(
+    async (messageId: string): Promise<boolean> => {
+      const failed = messages.find((m) => m.id === messageId && m.status === 'failed');
+      if (!failed) return false;
+      markMessage(messageId, { status: 'sending' });
+      return deliverChatMessage({ ...failed, status: 'sending' });
+    },
+    [messages, markMessage, deliverChatMessage]
   );
 
   const onCreateBookmark = useCallback(
@@ -1737,6 +1862,7 @@ export function ClassroomStateProvider({
       onToggleRevealResponses,
       onEvaluateResponse,
       onSendMessage,
+      onRetryMessage,
       onCreateBookmark,
       onToggleRaiseHand,
       onCoachLowerHand,
@@ -1793,6 +1919,7 @@ export function ClassroomStateProvider({
       onToggleRevealResponses,
       onEvaluateResponse,
       onSendMessage,
+      onRetryMessage,
       onCreateBookmark,
       onToggleRaiseHand,
       onCoachLowerHand,

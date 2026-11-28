@@ -189,6 +189,8 @@ export interface ChatMessage {
   isPrivate: boolean;
   recipientId?: string;
   createdAt: string;
+  /** Client-side delivery state: 'sending' until the server confirms, 'failed' if it could not be saved. */
+  status?: 'sending' | 'sent' | 'failed';
 }
 
 export interface StudentResponseItem {

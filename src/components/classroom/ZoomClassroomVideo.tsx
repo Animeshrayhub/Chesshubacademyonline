@@ -65,6 +65,35 @@ const ZoomClassroomVideo = forwardRef<ZoomClassroomVideoHandle, ZoomClassroomVid
     const isJoinedRef = useRef(false);
     // Track whether Zoom has been initialized to prevent remounting
     const isInitializedRef = useRef(false);
+    const mountedRef = useRef(true);
+    // Shown over the video when Zoom itself reports a problem (it used to fail silently)
+    const [connectionNotice, setConnectionNotice] = useState<string | null>(null);
+
+    /**
+     * Really leaves the meeting and releases the embedded client (camera, microphone, ghost
+     * participant). The SDK's method is `leaveMeeting()` — there is no `leave()` — and
+     * `destroyClient()` frees the page so a retry starts clean.
+     */
+    const teardownClient = useCallback(() => {
+      const client = clientRef.current;
+      clientRef.current = null;
+      isJoinedRef.current = false;
+      isInitializedRef.current = false;
+      if (!client) return;
+      (async () => {
+        try {
+          await client.leaveMeeting();
+        } catch {
+          /* not in a meeting, or already left */
+        }
+        try {
+          const ZoomMtgEmbedded = (await import('@zoom/meetingsdk/embedded')).default;
+          ZoomMtgEmbedded.destroyClient();
+        } catch {
+          /* nothing to destroy */
+        }
+      })();
+    }, []);
 
     const propsRef = useRef({
       classId,
@@ -246,7 +275,8 @@ const ZoomClassroomVideo = forwardRef<ZoomClassroomVideoHandle, ZoomClassroomVid
         }
 
         const { signature, sdkKey, zak, meetingNumber: apiMn } = sigRes.data;
-        const finalMeetingNumber = pMn || apiMn;
+        // Use the number the server signed: the signature only validates for that exact meeting.
+        const finalMeetingNumber = apiMn || pMn;
 
         // Read actual layout dimensions after DOM has settled
         await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -262,6 +292,7 @@ const ZoomClassroomVideo = forwardRef<ZoomClassroomVideoHandle, ZoomClassroomVid
           zoomAppRoot: containerRef.current,
           language: 'en-US',
           patchJsMedia: true,
+          leaveOnPageUnload: true,
           maximumVideosInGalleryView: 25,
           customize: {
             video: {
@@ -300,6 +331,13 @@ const ZoomClassroomVideo = forwardRef<ZoomClassroomVideoHandle, ZoomClassroomVid
         } finally {
           clearTimeout(safetyTimeout);
           setIsLoading(false);
+        }
+
+        if (!mountedRef.current) {
+          // The user left the classroom while Zoom was still connecting: do not leave a ghost behind.
+          isJoinedRef.current = true;
+          teardownClient();
+          return;
         }
 
         isJoinedRef.current = true;
@@ -410,10 +448,23 @@ const ZoomClassroomVideo = forwardRef<ZoomClassroomVideoHandle, ZoomClassroomVid
             updateMediaStateFromClient();
           });
           zoomClient.on('connection-change', (status: any) => {
-            if (status?.state === 'Connected' || status?.state === 'Joined') {
+            const state = status?.state;
+            if (state === 'Connected' || state === 'Joined') {
               setIsLoading(false);
+              setConnectionNotice(null);
               propsRef.current.onConnectionChange?.('connected');
               setTimeout(autoEnableMedia, 300);
+            } else if (state === 'Reconnecting') {
+              setConnectionNotice('Video connection lost — reconnecting…');
+              propsRef.current.onConnectionChange?.('reconnecting');
+            } else if (state === 'Closed') {
+              // The meeting ended (coach ended it) or we were removed from it.
+              setConnectionNotice('The video meeting has ended.');
+              propsRef.current.onConnectionChange?.('disconnected');
+              propsRef.current.onMeetingEnd?.();
+            } else if (state === 'Fail') {
+              setConnectionNotice('Video connection failed. Use Retry below to reconnect.');
+              propsRef.current.onConnectionChange?.('disconnected');
             }
           });
           zoomClient.on('network-quality-change', (payload: any) => {
@@ -443,13 +494,14 @@ const ZoomClassroomVideo = forwardRef<ZoomClassroomVideoHandle, ZoomClassroomVid
           setErrorMsg('Live video standby. Click below to connect.');
         }
       }
-    }, [getContainerDimensions, updateMediaStateFromClient]);
+    }, [getContainerDimensions, updateMediaStateFromClient, teardownClient]);
 
     const handleRetry = useCallback(() => {
-      isInitializedRef.current = false;
+      teardownClient();
       setErrorMsg(null);
+      setConnectionNotice(null);
       initZoomMeeting();
-    }, [initZoomMeeting]);
+    }, [initZoomMeeting, teardownClient]);
 
     // Observe container resize
     useEffect(() => {
@@ -459,8 +511,12 @@ const ZoomClassroomVideo = forwardRef<ZoomClassroomVideoHandle, ZoomClassroomVid
           const { width, height } = entry.contentRect;
           if (width > 50 && height > 50 && clientRef.current && isJoinedRef.current) {
             try {
-              if (typeof clientRef.current.recenterVideo === 'function') {
-                clientRef.current.recenterVideo();
+              if (typeof clientRef.current.updateVideoOptions === 'function') {
+                clientRef.current.updateVideoOptions({
+                  viewSizes: {
+                    default: { width: Math.max(320, Math.floor(width)), height: Math.max(180, Math.floor(height)) },
+                  },
+                });
               }
             } catch {}
           }
@@ -473,17 +529,15 @@ const ZoomClassroomVideo = forwardRef<ZoomClassroomVideoHandle, ZoomClassroomVid
     // Mount-only initialization effect: runs ONCE on mount, leaves on true unmount
     useEffect(() => {
       let mounted = true;
+      mountedRef.current = true;
       const timer = setTimeout(() => {
         if (mounted) initZoomMeeting();
       }, 150);
       return () => {
         mounted = false;
+        mountedRef.current = false;
         clearTimeout(timer);
-        if (clientRef.current && isJoinedRef.current) {
-          try {
-            clientRef.current.leave();
-          } catch {}
-        }
+        teardownClient();
       };
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
@@ -495,6 +549,24 @@ const ZoomClassroomVideo = forwardRef<ZoomClassroomVideoHandle, ZoomClassroomVid
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 bg-slate-900/90 border border-slate-700/60 backdrop-blur-md px-3 py-1 rounded-full flex items-center gap-2 shadow-xl pointer-events-none transition-opacity">
             <div className="w-3 h-3 border-2 border-primary border-t-transparent rounded-full animate-spin" />
             <span className="text-[10px] font-bold text-slate-200">{statusText}</span>
+          </div>
+        )}
+
+        {connectionNotice && (
+          <div
+            role="status"
+            className="absolute top-3 left-1/2 -translate-x-1/2 z-20 max-w-[90%] bg-amber-500/15 border border-amber-500/40 backdrop-blur-md px-3 py-1 rounded-full shadow-xl flex items-center gap-2"
+          >
+            <span className="text-[10px] font-bold text-amber-200">{connectionNotice}</span>
+            {connectionNotice.includes('Retry') || connectionNotice.includes('ended') ? (
+              <button
+                type="button"
+                onClick={handleRetry}
+                className="text-[10px] font-bold underline text-amber-100 hover:text-white pointer-events-auto"
+              >
+                {connectionNotice.includes('ended') ? 'Rejoin' : 'Retry'}
+              </button>
+            ) : null}
           </div>
         )}
 

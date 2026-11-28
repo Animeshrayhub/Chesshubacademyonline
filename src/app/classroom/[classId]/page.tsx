@@ -356,22 +356,19 @@ export default async function ClassroomPage({ params }: { params: { classId: str
 
   const effectiveSessionId = sessionId || params.classId;
 
-  // Development diagnostic log
-  console.log('[CLASS JOIN DEBUG]', {
-    authenticatedUserId: user.id,
-    requestedId: params.classId,
-    requestedIdType: 'class.id',
-    classFound: Boolean(cls),
-    sessionFound: Boolean(sessionId),
-    classId: params.classId,
-    sessionId: effectiveSessionId,
-    coachId: cls.coach_id,
-    meetingProvider: videoProvider,
-    meetingId: activeZoomMeetingId || null,
-    meetingUrl: activeMeetingUrl,
-    authorization: isAuthorized ? 'AUTHORIZED' : 'DENIED',
-    finalResult: role === 'student' && (!sessionId || sessionStatus === 'scheduled') ? 'WAITING_ROOM' : 'CLASSROOM_OPEN',
-  });
+  // Development diagnostic log. Never in production: it would put user ids and the meeting
+  // join link (which carries the meeting passcode) into the server logs.
+  if (process.env.NODE_ENV !== 'production') {
+    console.log('[CLASS JOIN DEBUG]', {
+      requestedId: params.classId,
+      classFound: Boolean(cls),
+      sessionFound: Boolean(sessionId),
+      sessionId: effectiveSessionId,
+      meetingProvider: videoProvider,
+      authorization: isAuthorized ? 'AUTHORIZED' : 'DENIED',
+      finalResult: role === 'student' && (!sessionId || sessionStatus === 'scheduled') ? 'WAITING_ROOM' : 'CLASSROOM_OPEN',
+    });
+  }
 
   // 7. Student check: If no active session exists yet, show waiting room
   if (role === 'student' && (!sessionId || sessionStatus === 'scheduled')) {

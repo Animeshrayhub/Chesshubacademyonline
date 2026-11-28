@@ -265,22 +265,17 @@ export async function startClassAction(id: string) {
       .update({ status: 'LIVE', updated_at: new Date().toISOString() })
       .eq('id', id);
 
-    // Development diagnostic log
-    console.log('[CLASS JOIN DEBUG]', {
-      authenticatedUserId: user.id,
-      requestedId: id,
-      requestedIdType: 'class.id',
-      classFound: Boolean(cls),
-      sessionFound: Boolean(sessionId),
-      classId: id,
-      sessionId,
-      coachId: cls.coach_id,
-      meetingProvider: provider,
-      meetingId: cls.zoom_meeting_id || null,
-      meetingUrl: provider === 'GOOGLE_MEET' ? activeMeetUri : activeZoomUrl,
-      authorization: 'AUTHORIZED',
-      finalResult: 'LIVE',
-    });
+    // Development diagnostic log. Never in production: it would put user ids and the meeting
+    // join link (which carries the meeting passcode) into the server logs.
+    if (process.env.NODE_ENV !== 'production') {
+      console.log('[CLASS JOIN DEBUG]', {
+        requestedId: id,
+        classFound: Boolean(cls),
+        sessionFound: Boolean(sessionId),
+        meetingProvider: provider,
+        finalResult: 'LIVE',
+      });
+    }
 
     // Broadcast CLASS_STARTED in real time across channels
     try {
