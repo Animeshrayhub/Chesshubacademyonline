@@ -2,6 +2,7 @@
 
 import React, { useRef, useState, useEffect, useCallback } from 'react';
 import ZoomClassroomVideo, { type ZoomClassroomVideoHandle } from '@/components/classroom/ZoomClassroomVideo';
+import { safeGetItem, safeSetItem } from '@/lib/safeStorage';
 
 interface ClassroomZoomProps {
   classId: string;
@@ -90,7 +91,7 @@ export default function ClassroomZoom({
 
   const [layoutMode, setLayoutMode] = useState<'gallery' | 'speaker'>(() => {
     if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('classroom_zoom_layout');
+      const saved = safeGetItem('classroom_zoom_layout');
       if (saved === 'speaker' || saved === 'gallery') return saved;
     }
     return 'gallery';
@@ -178,12 +179,40 @@ export default function ClassroomZoom({
     }
   }, [openCompanionWindow]);
 
-  const handleCopyLink = () => {
+  const handleCopyLink = async () => {
     if (!effectiveMeetingUrl) return;
-    if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      navigator.clipboard.writeText(effectiveMeetingUrl);
+    // The clipboard can refuse (permission denied, page not focused, insecure context). That used to be
+    // an unhandled promise rejection; now it falls back to the old copy command, and if even that is
+    // refused the link is shown so it can be copied by hand.
+    let copied = false;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(effectiveMeetingUrl);
+        copied = true;
+      }
+    } catch {
+      /* fall through to the fallback */
+    }
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = effectiveMeetingUrl;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
       setCopiedLink(true);
       setTimeout(() => setCopiedLink(false), 2500);
+    } else if (typeof window !== 'undefined') {
+      window.prompt('Copy the meeting link:', effectiveMeetingUrl);
     }
   };
 
@@ -194,8 +223,8 @@ export default function ClassroomZoom({
 
   const handleSelectLayout = async (mode: 'gallery' | 'speaker') => {
     setLayoutMode(mode);
+    safeSetItem('classroom_zoom_layout', mode); // a blocked/full browser store must not stop the view change
     try {
-      localStorage.setItem('classroom_zoom_layout', mode);
       await zoomRef.current?.changeViewType(mode);
     } catch {}
   };

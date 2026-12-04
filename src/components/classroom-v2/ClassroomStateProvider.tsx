@@ -309,7 +309,16 @@ export function ClassroomStateProvider({
   useEffect(() => {
     let isMounted = true;
     let isIntentionalClose = false;
-    const supabase = createSupabaseClient();
+    // A live-connection problem (missing config, a library error) must not take the classroom down: the
+    // board and chat still work through the server, so show a notice and keep going.
+    let supabase: ReturnType<typeof createSupabaseClient> | null = null;
+    try {
+      supabase = createSupabaseClient();
+    } catch (err) {
+      console.error('[Classroom] the live connection could not be created:', err);
+      setConnectionState('disconnected');
+      setErrorMessage('The live connection could not start. The board and chat still work, but updates from other people may arrive late. Reload the page to retry.');
+    }
     const channelName = `live-session:${sessionId}`;
     let currentChannel: any = null;
     // Private chat arrives on a topic only this user subscribes to, never on the shared class topic.
@@ -317,8 +326,8 @@ export function ClassroomStateProvider({
     let reconnectTimeout: NodeJS.Timeout | null = null;
     let reconnectAttempts = 0;
 
-    const initChannel = () => {
-      if (!isMounted) return;
+    const initChannelUnsafe = () => {
+      if (!isMounted || !supabase) return;
       if (currentChannel || currentUserChannel) {
         try {
           isIntentionalClose = true;
@@ -754,6 +763,17 @@ export function ClassroomStateProvider({
       });
       userChannel.subscribe();
       currentUserChannel = userChannel;
+    };
+
+    // Setting up the channel can throw (the library refuses some call orders). Never let that escape:
+    // an escape from this effect blanks the whole page, and one from the reconnect timer ends reconnecting.
+    const initChannel = () => {
+      try {
+        initChannelUnsafe();
+      } catch (err) {
+        console.error('[Classroom] realtime setup failed; will retry:', err);
+        scheduleReconnect();
+      }
     };
 
     const scheduleReconnect = () => {
