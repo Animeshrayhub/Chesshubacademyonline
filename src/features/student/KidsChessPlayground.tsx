@@ -15,7 +15,6 @@ import {
   toggleSoundMute,
 } from '@/utils/kidAudio';
 import { awardPlaygroundXpAction } from '@/actions/students';
-import { getStudentPuzzleStats, saveStudentPuzzleStats } from '@/lib/puzzles/progress';
 
 const ChessboardComponent = dynamic(
   () => import('react-chessboard').then((mod) => wrapChessboard(mod.Chessboard)),
@@ -410,11 +409,6 @@ export default function KidsChessPlayground({
         setCurrentXp(res.data.xp);
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('chesshub_xp_updated', { detail: { xp: res.data.xp } }));
-          const local = getStudentPuzzleStats();
-          if (local) {
-            local.xp = res.data.xp;
-            saveStudentPuzzleStats(local);
-          }
         }
       }
     } catch (err) {

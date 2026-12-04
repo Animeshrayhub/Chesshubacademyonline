@@ -3,10 +3,6 @@
 import React, { useState, useEffect, useTransition } from 'react';
 import Link from 'next/link';
 import type { LeaderboardResponse, LeaderboardCategory, LeaderboardEntry } from '@/lib/students/leaderboard';
-import {
-  DIVISIONS,
-  type DivisionTier,
-} from '@/lib/students/leaderboardSimulation';
 import { createSupabaseClient } from '@/lib/supabase/client';
 
 function IconTrophy({ className = 'w-4 h-4' }: { className?: string }) {
@@ -85,7 +81,6 @@ interface StudentLeaderboardHubProps {
 export default function StudentLeaderboardHub({ initialData }: StudentLeaderboardHubProps) {
   const [data, setData] = useState<LeaderboardResponse>(initialData);
   const [activeCategory, setActiveCategory] = useState<LeaderboardCategory>('xp');
-  const [selectedDivision, setSelectedDivision] = useState<DivisionTier | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [isPending, startTransition] = useTransition();
 
@@ -136,32 +131,23 @@ export default function StudentLeaderboardHub({ initialData }: StudentLeaderboar
   }, []);
 
   const baseList: LeaderboardEntry[] = data.entries[activeCategory] || [];
-  const currentList = selectedDivision === 'all'
-    ? baseList
-    : baseList.filter((e) => {
-        const dCfg = DIVISIONS[selectedDivision];
-        return e.rating >= dCfg.minElo && e.rating <= dCfg.maxElo;
-      });
 
-  const filteredList = currentList.filter(
-    (e) =>
-      e.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      e.username.toLowerCase().includes(searchQuery.toLowerCase())
-  );
+  const filteredList = baseList.filter((e) => e.name.toLowerCase().includes(searchQuery.toLowerCase()));
 
   const yourCurrentRank = data.yourStanding ? data.yourStanding[activeCategory] : null;
-  const youEntry = currentList.find((e) => e.isYou) || baseList.find((e) => e.isYou);
+  const youEntry = baseList.find((e) => e.isYou);
 
-  const getMetricLabel = (category: LeaderboardCategory, entry: LeaderboardEntry) => {
+  const getMetricLabel = (category: LeaderboardCategory, points: number | null | undefined) => {
+    if (points === null || points === undefined) return '—';
     switch (category) {
       case 'xp':
-        return `${entry.xp.toLocaleString()} XP`;
+        return `${points.toLocaleString()} XP`;
       case 'tactics':
-        return `${entry.tacticsSolved} Solved`;
+        return `${points} Solved`;
       case 'homework':
-        return `${entry.homeworkCompleted} Done`;
+        return `${points} Done`;
       case 'rating':
-        return `${entry.rating} Elo`;
+        return `${points} rating`;
     }
   };
 
@@ -174,7 +160,7 @@ export default function StudentLeaderboardHub({ initialData }: StudentLeaderboar
       case 'homework':
         return 'Study Workbook Completions';
       case 'rating':
-        return 'Rating & Bot Training Standings';
+        return 'Puzzle Rating Standings';
     }
   };
 
@@ -197,16 +183,6 @@ export default function StudentLeaderboardHub({ initialData }: StudentLeaderboar
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
-            {data.seasonInfo && (
-              <div className="text-[11px] font-mono text-slate-300 bg-slate-950 px-3.5 py-2 rounded-xl border border-slate-800 flex items-center gap-2 shadow-inner">
-                <span className="text-amber-400">⏱️</span>
-                <span className="text-slate-400">Weekly Reset:</span>
-                <span className="text-amber-400 font-bold">
-                  {data.seasonInfo.daysRemaining}d {data.seasonInfo.hoursRemaining}h
-                </span>
-              </div>
-            )}
-
             <button
               onClick={handleRefresh}
               disabled={isPending}
@@ -266,42 +242,10 @@ export default function StudentLeaderboardHub({ initialData }: StudentLeaderboar
             }`}
           >
             <IconSword className={`w-4 h-4 shrink-0 ${activeCategory === 'rating' ? 'text-slate-950' : 'text-amber-400'}`} />
-            <span>Training Rating</span>
+            <span>Puzzle Rating</span>
           </button>
         </div>
 
-        {/* ─── League Division Pills ─── */}
-        <div className="mt-4 pt-3 border-t border-slate-800/60 flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0 scrollbar-none text-xs">
-          <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider shrink-0">Division:</span>
-          <button
-            onClick={() => setSelectedDivision('all')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
-              selectedDivision === 'all'
-                ? 'bg-slate-800 text-white border border-slate-700'
-                : 'bg-slate-950 text-slate-400 hover:text-white border border-transparent'
-            }`}
-          >
-            All Divisions
-          </button>
-          {(['bronze', 'silver', 'gold', 'diamond'] as DivisionTier[]).map((divKey) => {
-            const dCfg = DIVISIONS[divKey];
-            const isSel = selectedDivision === divKey;
-            return (
-              <button
-                key={divKey}
-                onClick={() => setSelectedDivision(divKey)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-                  isSel
-                    ? 'bg-slate-800 text-amber-400 font-extrabold border border-amber-500/40 shadow-sm'
-                    : 'bg-slate-950 text-slate-400 hover:text-white border border-transparent'
-                }`}
-              >
-                <span>{dCfg.badge}</span>
-                <span>{dCfg.name}</span>
-              </button>
-            );
-          })}
-        </div>
       </div>
 
       {/* ─── Your Personal Standing Hero Card (Golden Accent Border) ─── */}
@@ -316,18 +260,12 @@ export default function StudentLeaderboardHub({ initialData }: StudentLeaderboar
                 <span className="text-[11px] font-black text-amber-400 uppercase tracking-wider">
                   Your Standing
                 </span>
-                <span className="bg-slate-800 text-slate-300 border border-slate-700 text-[10px] font-bold px-2 py-0.5 rounded-full">
-                  {youEntry.level}
-                </span>
-                <span className="bg-amber-500/10 text-amber-300 border border-amber-500/20 text-[10px] font-bold px-2 py-0.5 rounded-full">
-                  {data.yourStanding?.division ? DIVISIONS[data.yourStanding.division]?.name : 'Bronze League'}
-                </span>
               </div>
               <h3 className="text-lg font-bold text-white mt-0.5">
                 {youEntry.name} <span className="text-xs text-amber-400 font-medium">(You)</span>
               </h3>
               <p className="text-xs text-slate-400">
-                Ranked <strong className="text-white font-extrabold">#{yourCurrentRank?.rank || youEntry.rank}</strong> of {filteredList.length} enrolled academy peers
+                Ranked <strong className="text-white font-extrabold">#{yourCurrentRank?.rank ?? youEntry.rank}</strong> of {data.totalStudents} academy students
               </p>
             </div>
           </div>
@@ -335,20 +273,12 @@ export default function StudentLeaderboardHub({ initialData }: StudentLeaderboar
           <div className="flex items-center gap-5 sm:gap-6 bg-slate-950 border border-slate-800 px-5 py-3 rounded-2xl self-stretch sm:self-auto justify-between sm:justify-end">
             <div className="text-center">
               <div className="text-[10px] uppercase font-bold text-slate-500">Current Rank</div>
-              <div className="text-xl font-extrabold text-amber-400 font-mono">#{yourCurrentRank?.rank || youEntry.rank}</div>
+              <div className="text-xl font-extrabold text-amber-400 font-mono">#{yourCurrentRank?.rank ?? youEntry.rank}</div>
             </div>
             <div className="w-px h-7 bg-slate-800" />
             <div className="text-center">
               <div className="text-[10px] uppercase font-bold text-slate-500">Score</div>
-              <div className="text-xl font-extrabold text-white font-mono">{getMetricLabel(activeCategory, youEntry)}</div>
-            </div>
-            <div className="w-px h-7 bg-slate-800" />
-            <div className="text-center">
-              <div className="text-[10px] uppercase font-bold text-slate-500">Streak</div>
-              <div className="text-xl font-extrabold text-amber-400 flex items-center justify-center gap-1">
-                <IconFlame className="w-4 h-4 text-amber-400" />
-                <span>{youEntry.streak}d</span>
-              </div>
+              <div className="text-xl font-extrabold text-white font-mono">{getMetricLabel(activeCategory, youEntry.points)}</div>
             </div>
           </div>
         </div>
@@ -386,10 +316,8 @@ export default function StudentLeaderboardHub({ initialData }: StudentLeaderboar
               <tr className="bg-slate-950/60 border-b border-slate-800 text-[10px] uppercase tracking-wider font-bold text-slate-400">
                 <th className="py-3 px-4 text-center w-14">Rank</th>
                 <th className="py-3 px-4">Student</th>
-                <th className="py-3 px-4 text-center">Division</th>
-                <th className="py-3 px-4 text-center">Streak</th>
                 <th className="py-3 px-4 text-right">
-                  {activeCategory === 'xp' ? 'Total XP' : activeCategory === 'tactics' ? 'Puzzles' : activeCategory === 'homework' ? 'Workbooks' : 'Elo Rating'}
+                  {activeCategory === 'xp' ? 'Total XP' : activeCategory === 'tactics' ? 'Puzzles' : activeCategory === 'homework' ? 'Workbooks' : 'Rating'}
                 </th>
                 <th className="py-3 px-4 text-right">Challenge</th>
               </tr>
@@ -402,7 +330,7 @@ export default function StudentLeaderboardHub({ initialData }: StudentLeaderboar
 
                 return (
                   <tr
-                    key={entry.id}
+                    key={`${entry.rank}-${entry.name}`}
                     className={`transition-colors ${
                       entry.isYou
                         ? 'bg-amber-500/10 border-l-4 border-amber-500 text-white font-bold'
@@ -445,32 +373,14 @@ export default function StudentLeaderboardHub({ initialData }: StudentLeaderboar
                               </span>
                             )}
                           </div>
-                          <div className="text-[10px] text-slate-400 font-mono">
-                            {entry.rating} Elo • {entry.level}
-                          </div>
                         </div>
                       </div>
-                    </td>
-
-                    {/* Division */}
-                    <td className="py-3 px-4 text-center">
-                      <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-950 text-slate-300 border border-slate-800">
-                        {entry.rating >= 1200 ? '🥇 Gold' : entry.rating >= 800 ? '🥈 Silver' : '🥉 Bronze'}
-                      </span>
-                    </td>
-
-                    {/* Streak */}
-                    <td className="py-3 px-4 text-center">
-                      <span className="inline-flex items-center gap-1 font-semibold text-amber-400 text-xs">
-                        <IconFlame className="w-3 h-3 text-amber-400" />
-                        <span>{entry.streak}d</span>
-                      </span>
                     </td>
 
                     {/* Metric Score */}
                     <td className="py-3 px-4 text-right">
                       <span className="font-extrabold text-amber-400 font-mono text-xs">
-                        {getMetricLabel(activeCategory, entry)}
+                        {getMetricLabel(activeCategory, entry.points)}
                       </span>
                     </td>
 
@@ -494,8 +404,8 @@ export default function StudentLeaderboardHub({ initialData }: StudentLeaderboar
 
               {filteredList.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="py-10 text-center text-xs text-slate-400 italic">
-                    No students found matching your search.
+                  <td colSpan={4} className="py-10 text-center text-xs text-slate-400 italic">
+                    {baseList.length === 0 ? 'No one is on this board yet.' : 'No students found matching your search.'}
                   </td>
                 </tr>
               )}

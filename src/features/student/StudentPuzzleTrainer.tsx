@@ -4,15 +4,8 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import dynamic from 'next/dynamic';
 import { Chess } from 'chess.js';
 import { wrapChessboard } from '@/components/dashboard/ui/ChessboardWrapper';
-import { recordStudentActivityAction } from '@/actions/activity';
 import { playChessSound } from '@/utils/chessAudio';
-import {
-  recordPuzzleAttempt,
-  getStudentPuzzleStats,
-  saveStudentPuzzleStats,
-  hydrateStatsFromDb,
-  getTodayDateString,
-} from '@/lib/puzzles/progress';
+import { findMatchingLegalMove, type MatchedMove } from '@/lib/puzzles/moves';
 import ChessCoachAvatar, { CoachAvatarState } from '@/components/dashboard/ui/ChessCoachAvatar';
 import { customChessPieces } from '@/components/dashboard/ui/ChessPieces';
 
@@ -39,70 +32,29 @@ export interface LichessPuzzle {
 
 export const MAX_CHANCES = 6;
 
-export interface MatchedMove {
-  from: string;
-  to: string;
-  promotion?: string;
-  san: string;
-  uci: string;
-  captured?: string;
-}
+// Re-exported so existing imports from this file keep working. The matcher itself is shared with
+// the server (which is what actually decides whether a move is right): lib/puzzles/moves.ts.
+export { findMatchingLegalMove };
+export type { MatchedMove };
 
-/**
- * Robustly matches any move representation (SAN like "Nd6+", "O-O", "Nxc8" or UCI like "f5d6", "e7e8q")
- * against the legal moves of the current board position.
- */
-export function findMatchingLegalMove(game: Chess, moveStr: string): MatchedMove | null {
-  if (!moveStr || !game) return null;
-  const raw = moveStr.trim();
-  const clean = raw.toLowerCase().replace(/[\s\-\#\+\!\?\=x]/g, '');
+type ServerReply = { ok: boolean; status: number; data: any };
 
-  let legalMoves: any[] = [];
+/** Codes meaning "the answer was checked but the result is not saved yet — retry". */
+const SAVE_PENDING_CODES = ['history_unavailable', 'save_failed', 'save_pending'];
+
+/** One call to the server-checked puzzle API. Never throws. */
+async function attemptApi(body: Record<string, unknown>): Promise<ServerReply> {
   try {
-    legalMoves = game.moves({ verbose: true });
+    const res = await fetch('/api/puzzles/attempt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok && data?.success !== false, status: res.status, data };
   } catch {
-    return null;
+    return { ok: false, status: 0, data: { error: 'Network problem. Check your connection and try again.' } };
   }
-
-  for (const m of legalMoves) {
-    const uci = `${m.from}${m.to}${m.promotion || ''}`.toLowerCase();
-    const san = m.san;
-    const cleanSan = san.toLowerCase().replace(/[\s\-\#\+\!\?\=x]/g, '');
-
-    // 1. Direct UCI match (e.g. "f5d6", "e7e8q")
-    if (uci === raw.toLowerCase() || uci === clean) {
-      return { from: m.from, to: m.to, promotion: m.promotion, san: m.san, uci, captured: m.captured };
-    }
-
-    // 2. Direct SAN match (e.g. "Nd6+", "O-O", "Nxc8")
-    if (san.toLowerCase() === raw.toLowerCase() || san === raw) {
-      return { from: m.from, to: m.to, promotion: m.promotion, san: m.san, uci, captured: m.captured };
-    }
-
-    // 3. Sanitized SAN match (e.g. "nd6", "nxc8" vs "Nd6+", "Nxc8")
-    if (cleanSan === clean) {
-      return { from: m.from, to: m.to, promotion: m.promotion, san: m.san, uci, captured: m.captured };
-    }
-
-    // 4. Match stripped check/exclamation symbols e.g. "Nd6" vs "Nd6+"
-    const rawNoPunct = raw.replace(/[\+\#\!]*/g, '').toLowerCase();
-    const sanNoPunct = san.replace(/[\+\#\!]*/g, '').toLowerCase();
-    if (sanNoPunct === rawNoPunct) {
-      return { from: m.from, to: m.to, promotion: m.promotion, san: m.san, uci, captured: m.captured };
-    }
-  }
-
-  // 5. Fallback via chess.js parse
-  try {
-    const temp = new Chess(game.fen());
-    const res = temp.move(raw, { strict: false });
-    if (res) {
-      const uci = `${res.from}${res.to}${res.promotion || ''}`.toLowerCase();
-      return { from: res.from, to: res.to, promotion: res.promotion, san: res.san, uci, captured: res.captured };
-    }
-  } catch {}
-
-  return null;
 }
 
 function buildSolutionFens(initialFen: string, solutionMoves: string[]): string[] {
@@ -162,6 +114,21 @@ export const DIFFICULTY_TIERS = [
   { id: 'EXPERT', label: 'Expert (1800-2200)', icon: '💎' },
   { id: 'MASTER', label: 'Master (2200+)', icon: '👑' },
 ];
+
+/** The browser's view of a puzzle that is open: no solution, no themes (they would give the answer away). */
+function toTrainerPuzzle(p: any): LichessPuzzle {
+  return {
+    id: p.id,
+    rating: p.rating,
+    fen: p.fen,
+    solution: [], // never sent while the puzzle is open
+    themes: [],
+    category: p.category || 'TACTICS',
+    sideToMove: p.sideToMove,
+    title: p.title,
+    source: p.source,
+  };
+}
 
 export default function StudentPuzzleTrainer() {
   const [practiceMode, setPracticeMode] = useState<TrainerMode>('daily');
@@ -352,6 +319,10 @@ export default function StudentPuzzleTrainer() {
   // Retry currently displayed puzzle from scratch
   const handleRetryCurrentPuzzle = () => {
     if (!currentPuzzle) return;
+    if (!currentPuzzle.solution || currentPuzzle.solution.length === 0) {
+      setFeedback({ type: 'warn', text: 'Load the next puzzle to keep practising.' });
+      return;
+    }
     clearAnimationInterval();
     setIsSolved(false);
     setIsFailed(false);
@@ -376,19 +347,73 @@ export default function StudentPuzzleTrainer() {
     setPetReaction('Calculate all responses before making your move!');
   };
 
-  // Fetch puzzle from proxy route with adaptive matchmaking, theme filters, & mistakes queue support
+  // ── Server-checked puzzle flow ────────────────────────────────────────────────
+  // The SERVER picks the puzzle, keeps the solution, checks every move, counts mistakes and hints,
+  // and alone changes rating / XP / streak / the mistakes list. This screen only draws the board and
+  // shows what the server says — it never receives the solution while a puzzle is open.
+  const [attemptId, setAttemptId] = useState<string | null>(null);
+  const [bootstrapped, setBootstrapped] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [moveBusy, setMoveBusy] = useState(false);
+  const startSeq = useRef(0);
+  const skipAutoStartOnce = useRef(false);
+  const moveBusyRef = useRef(false);
+  const ratingRef = useRef(studentRating);
+  ratingRef.current = studentRating;
+  const ladderRef = useRef(ladderOffset);
+  ladderRef.current = ladderOffset;
+  /** Ask for a fresh puzzle with the current mode / filters (even when nothing else changed). */
+  const bump = useCallback(() => setReloadTick((t) => t + 1), []);
+
+  /** The server's numbers are the only numbers: rating, streak, counts, today's goal, review list. */
+  const applyStats = useCallback((st: any) => {
+    if (!st) return;
+    if (typeof st.tacticalRating === 'number') setStudentRating(st.tacticalRating);
+    if (typeof st.currentStreak === 'number') setStreak(st.currentStreak);
+    if (typeof st.totalSolved === 'number') setPuzzlesSolved(st.totalSolved);
+    if (typeof st.totalAttempted === 'number') setPuzzlesAttempted(st.totalAttempted);
+    if (Array.isArray(st.reviewMistakes)) setMistakesQueue(st.reviewMistakes);
+    if (typeof st.todaySolved === 'number') setTodaySolved(st.todaySolved);
+    if (typeof st.dailyGoalAchieved === 'boolean') setDailyGoalAchieved(st.dailyGoalAchieved);
+  }, []);
+
+  /** Show a puzzle the server has just opened (or re-opened after a refresh). */
+  const applyAttempt = useCallback((a: any, stats: any, resumed: boolean) => {
+    const p = a.puzzle;
+    setCurrentPuzzle(toTrainerPuzzle(p));
+    setAttemptId(a.attemptId);
+    setBoardFen(p.fen);
+    try {
+      chessRef.current = new Chess(p.fen);
+    } catch {
+      chessRef.current = new Chess();
+    }
+    setLastMoveSquares(p.opponentMove?.from && p.opponentMove?.to ? { from: p.opponentMove.from, to: p.opponentMove.to } : {});
+    setLives(a.chancesLeft);
+    setAttempts(MAX_CHANCES - a.chancesLeft + 1);
+    setHintLevel((a.hintLevel || 0) as 0 | 1 | 2);
+    setSolveStartTime(Date.now());
+    if (p.id && !seenPuzzlesRef.current.includes(p.id)) seenPuzzlesRef.current.push(p.id);
+    applyStats(stats);
+    setFeedback({
+      type: 'neutral',
+      text: resumed
+        ? `Welcome back — your puzzle is right where you left it. ${a.chancesLeft} ${a.chancesLeft === 1 ? 'chance' : 'chances'} remaining.`
+        : `Find the best move for ${p.sideToMove === 'white' ? 'White ⚪' : 'Black ⬛'}! (${a.chancesLeft} chances remaining)`,
+    });
+    setPetReaction(
+      p.source === 'ACADEMY'
+        ? '♟️ Academy Curated Lesson Puzzle! Find the coach-assigned tactical sequence.'
+        : '⚡ Rated tactical position loaded! Calculate all defensive replies.'
+    );
+  }, [applyStats]);
+
+  // Ask the server for the next puzzle (mode, category, theme and level are only a REQUEST — the
+  // server chooses, never repeats a puzzle the student solved, and says plainly when it has run out).
   const fetchPuzzle = useCallback(
-    async (
-      mode: TrainerMode,
-      category: PuzzleCategory,
-      idx: number,
-      currentRating: number,
-      themeOverride?: string,
-      tierOverride?: 'AUTO' | 'BEGINNER' | 'INTERMEDIATE' | 'ADVANCED' | 'EXPERT' | 'MASTER'
-    ) => {
-      // 'theme' and 'rating' modes behave like 'unlimited' server-side
-      const resolvedMode: 'daily' | 'unlimited' | 'mistakes' =
-        mode === 'theme' || mode === 'rating' ? 'unlimited' : mode;
+    async (mode: TrainerMode, category: PuzzleCategory, idx: number) => {
+      const seq = ++startSeq.current;
+      clearAnimationInterval();
       setLoading(true);
       setIsSolved(false);
       setIsFailed(false);
@@ -396,307 +421,344 @@ export default function StudentPuzzleTrainer() {
       setRatingDelta(null);
       setHintLevel(0);
       setCustomSquareStyles({});
+      setSelectedSquare(null);
       setSolutionStep(0);
       setAttempts(1);
       setLives(MAX_CHANCES);
       setUserMoveInput('');
+      setAttemptId(null);
+      setSolutionFens([]);
+      setStepReviewIndex(0);
+      moveBusyRef.current = false;
+      setMoveBusy(false);
 
-      try {
-        let url = '';
-        if (resolvedMode === 'daily') {
-          url = `/api/puzzles/lichess?type=daily&date=${getTodayDateString()}`;
-        } else if (resolvedMode === 'mistakes') {
-          const currentStats = getStudentPuzzleStats();
-          const mistakes = mistakesQueue.length > 0 ? mistakesQueue : (currentStats.reviewMistakes || []);
-          if (mistakes.length === 0) {
-            setCurrentPuzzle(null);
-            setFeedback({
-              type: 'success',
-              text: '🎉 Great job! You have zero failed puzzles in your mistake review queue.',
-            });
-            setPetReaction('All mistakes conquered! Switch to Unlimited Practice or Daily Challenge.');
-            setLoading(false);
-            return;
-          }
-          const targetId = mistakes[idx % mistakes.length];
-          url = `/api/puzzles/lichess?puzzleId=${targetId}`;
+      const res = await attemptApi({
+        action: 'start',
+        mode,
+        category,
+        theme: (mode === 'theme' || mode === 'unlimited') && selectedTheme !== 'ALL' ? selectedTheme : undefined,
+        tier: mode === 'rating' ? difficultyTier : 'AUTO',
+        rating: Math.max(400, ratingRef.current + ladderRef.current),
+        exclude: seenPuzzlesRef.current.slice(-25),
+        index: idx,
+      });
+      if (seq !== startSeq.current) return; // a newer request replaced this one
+
+      if (!res.ok) {
+        const code = res.data?.code;
+        setCurrentPuzzle(null);
+        if (code === 'no_mistakes') {
+          setFeedback({ type: 'success', text: '🎉 Great job! You have zero failed puzzles in your mistake review queue.' });
+          setPetReaction('All mistakes conquered! Switch to Unlimited Practice or Daily Challenge.');
+        } else if (code === 'exhausted' || code === 'empty') {
+          setFeedback({ type: 'warn', text: res.data?.error || 'No matching puzzles found for this theme/tier. Try another filter.' });
         } else {
-          const activeTier = tierOverride || difficultyTier;
-          let targetRating = currentRating;
-          if (activeTier === 'BEGINNER')          targetRating = 900;
-          else if (activeTier === 'INTERMEDIATE') targetRating = 1200;
-          else if (activeTier === 'ADVANCED')     targetRating = 1600;
-          else if (activeTier === 'EXPERT')       targetRating = 2000;
-          else if (activeTier === 'MASTER')       targetRating = 2300;
-
-          const activeTheme = themeOverride !== undefined ? themeOverride : selectedTheme;
-          const themeQuery = activeTheme && activeTheme !== 'ALL' ? `&theme=${encodeURIComponent(activeTheme)}` : '';
-          const excludeQuery = seenPuzzlesRef.current.length > 0 ? `&exclude=${seenPuzzlesRef.current.slice(-25).join(',')}` : '';
-
-          url = `/api/puzzles/lichess?category=${category}&index=${idx}&rating=${targetRating}${themeQuery}${excludeQuery}`;
+          setFeedback({ type: 'error', text: res.data?.error || 'Failed to load puzzle. Please check your connection.' });
         }
-
-        const res = await fetch(url);
-        const data = await res.json();
-
-        if (data.success && data.puzzle) {
-          const p: LichessPuzzle = data.puzzle;
-          setCurrentPuzzle(p);
-          setBoardFen(p.fen);
-          const fens = buildSolutionFens(p.fen, p.solution || []);
-          setSolutionFens(fens);
-          setStepReviewIndex(0);
-
-          // Highlight opponent's setup move on the board
-          if ((p as any).opponentMove?.from && (p as any).opponentMove?.to) {
-            setLastMoveSquares({
-              from: (p as any).opponentMove.from,
-              to: (p as any).opponentMove.to,
-            });
-          } else {
-            setLastMoveSquares({});
-          }
-
-          if (p.id && !seenPuzzlesRef.current.includes(p.id)) {
-            seenPuzzlesRef.current.push(p.id);
-          }
-
-          try {
-            chessRef.current = new Chess(p.fen);
-          } catch (e) {
-            chessRef.current = new Chess();
-          }
-
-          setSolveStartTime(Date.now());
-
-          // Refresh persistence: check if Daily Challenge or puzzle was already completed today
-          const todayStr = getTodayDateString();
-          const currentStats = getStudentPuzzleStats();
-          const alreadySolvedToday =
-            mode === 'daily' &&
-            ((currentStats.dailyChallengeSolvedDate === todayStr && currentStats.dailyChallengeSolvedPuzzleId === p.id) ||
-              currentStats.historyLog?.some((h) => h.puzzleId === p.id && h.isCorrect && h.date.startsWith(todayStr)));
-
-          if (alreadySolvedToday) {
-            setIsSolved(true);
-            setFeedback({
-              type: 'success',
-              text: `✓ Today's Daily Challenge completed! (+XP & rating awarded). You can review or practice unlimited puzzles.`,
-            });
-            setPetReaction('Daily Challenge completed for today! Keep up the great tactical momentum.');
-          } else {
-            setFeedback({
-              type: 'neutral',
-              text: `Find the best move for ${p.sideToMove === 'white' ? 'White ⚪' : 'Black ⬛'}! (${MAX_CHANCES} chances remaining)`,
-            });
-            setPetReaction(
-              p.source === 'ACADEMY'
-                ? '♟️ Academy Curated Lesson Puzzle! Find the coach-assigned tactical sequence.'
-                : '⚡ Rated tactical position loaded! Calculate all defensive replies.'
-            );
-          }
-        } else {
-          setFeedback({
-            type: 'warn',
-            text: data.error || 'No matching puzzles found for this theme/tier. Try another filter.',
-          });
-        }
-      } catch (err) {
-        setFeedback({
-          type: 'error',
-          text: 'Failed to load puzzle. Please check your connection.',
-        });
-      } finally {
         setLoading(false);
+        return;
       }
+
+      if (res.data.alreadySolvedToday) {
+        const p = res.data.puzzle;
+        setCurrentPuzzle(toTrainerPuzzle(p));
+        setBoardFen(p.fen);
+        try {
+          chessRef.current = new Chess(p.fen);
+        } catch {
+          chessRef.current = new Chess();
+        }
+        setLastMoveSquares({});
+        setIsSolved(true);
+        applyStats(res.data.stats);
+        setFeedback({
+          type: 'success',
+          text: `✓ Today's Daily Challenge completed! (+XP & rating awarded). You can review or practice unlimited puzzles.`,
+        });
+        setPetReaction('Daily Challenge completed for today! Keep up the great tactical momentum.');
+        setLoading(false);
+        return;
+      }
+
+      applyAttempt(res.data.attempt, res.data.stats, false);
+      setLoading(false);
     },
-    [difficultyTier, selectedTheme, mistakesQueue]
+    [difficultyTier, selectedTheme, clearAnimationInterval, applyStats, applyAttempt]
   );
 
-  // Initial load & Hydration from Database
+  // On opening the page: FIRST pick up a puzzle that was left open (a refresh must not reset the
+  // mistakes already made on it), and only then let the normal "load a puzzle" effect run.
   useEffect(() => {
-    // 1. Initial local stats hydration
-    const stats = getStudentPuzzleStats();
-    if (stats) {
-      if (stats.currentStreak > 0) setStreak(stats.currentStreak);
-      if (stats.tacticalRating > 0) setStudentRating(stats.tacticalRating);
-      if (stats.totalSolved > 0) setPuzzlesSolved(stats.totalSolved);
-      if (stats.totalAttempted > 0) setPuzzlesAttempted(stats.totalAttempted);
-      if (Array.isArray(stats.reviewMistakes)) setMistakesQueue(stats.reviewMistakes);
-    }
-
-    // 2. Fetch server database sync
-    fetch('/api/puzzles/result')
-      .then((res) => res.json())
-      .then((data) => {
-        if (data?.success && data.stats) {
-          const dbStats = data.stats;
-          const hydrated = hydrateStatsFromDb(dbStats);
-          setStudentRating(hydrated.tacticalRating);
-          setPuzzlesSolved(hydrated.totalSolved);
-          setPuzzlesAttempted(hydrated.totalAttempted);
-          setStreak(hydrated.currentStreak);
-          setMistakesQueue(hydrated.reviewMistakes || []);
-          if (typeof dbStats.todaySolved === 'number') setTodaySolved(dbStats.todaySolved);
-          if (typeof dbStats.dailyGoalAchieved === 'boolean') setDailyGoalAchieved(dbStats.dailyGoalAchieved);
+    let alive = true;
+    (async () => {
+      const res = await attemptApi({ action: 'resume' });
+      if (!alive) return;
+      if (res.ok) {
+        applyStats(res.data.stats);
+        const a = res.data.attempt;
+        if (a) {
+          skipAutoStartOnce.current = true;
+          setPracticeMode(a.mode as TrainerMode);
+          applyAttempt(a, res.data.stats, true);
+          setLoading(false);
         }
-      })
-      .catch((e) => console.warn('Could not sync DB puzzle stats on mount:', e));
+      }
+      setBootstrapped(true);
+    })();
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Fetch puzzle when mode, category, or index changes
+  // Load a puzzle when the mode / category / filters change, or when asked to (bump).
   useEffect(() => {
-    const r = Math.max(400, studentRating);
-    if (practiceMode === 'theme') {
-      fetchPuzzle('theme', selectedCategory, categoryIndex, r, selectedTheme);
-    } else if (practiceMode === 'rating') {
-      fetchPuzzle('rating', selectedCategory, categoryIndex, r, undefined, difficultyTier);
-    } else {
-      fetchPuzzle(practiceMode, selectedCategory, categoryIndex, r);
+    if (!bootstrapped) return;
+    if (skipAutoStartOnce.current) {
+      skipAutoStartOnce.current = false;
+      return;
     }
-  }, [practiceMode, selectedCategory, categoryIndex, studentRating, fetchPuzzle, selectedTheme, difficultyTier]);
+    fetchPuzzle(practiceMode, selectedCategory, categoryIndex);
+  }, [bootstrapped, practiceMode, selectedCategory, categoryIndex, selectedTheme, difficultyTier, reloadTick, fetchPuzzle]);
 
-  // Handle move validation with universal SAN & UCI recognition
-  const checkMoveUci = (rawMove: string): boolean => {
-    if (!currentPuzzle || isSolved || isFailed || isReplayingSolution) return false;
-    if (!rawMove || !rawMove.trim()) return false;
+  // ── Moves ──────────────────────────────────────────────────────────────────
 
+  /** Replay of a FINISHED puzzle (its solution has been revealed). Counts for nothing. */
+  const checkMoveLocal = (rawMove: string): boolean => {
+    if (!currentPuzzle) return false;
     const expectedMoveStr = currentPuzzle.solution[solutionStep];
     if (!expectedMoveStr) return false;
 
     // Auto-complete pawn promotion if student omitted promotion letter
     let testMove = rawMove.trim();
     if (testMove.length === 4) {
-      const fromSq = testMove.substring(0, 2);
-      const toSq = testMove.substring(2, 4);
-      const piece = chessRef.current.get(fromSq as any);
-      if (piece && piece.type === 'p') {
-        const destRank = toSq[1];
-        if (destRank === '8' || destRank === '1') {
-          const promoChar = expectedMoveStr && expectedMoveStr.length >= 5 ? expectedMoveStr[4].toLowerCase() : 'q';
-          testMove = `${testMove}${promoChar}`;
-        }
+      const piece = chessRef.current.get(testMove.substring(0, 2) as any);
+      const destRank = testMove[3];
+      if (piece && piece.type === 'p' && (destRank === '8' || destRank === '1')) {
+        testMove = `${testMove}${expectedMoveStr.length >= 5 ? expectedMoveStr[4].toLowerCase() : 'q'}`;
       }
     }
 
-    // Resolve user's move and expected move on current board
     const userMatched = findMatchingLegalMove(chessRef.current, testMove) || findMatchingLegalMove(chessRef.current, rawMove);
     const expectedMatched = findMatchingLegalMove(chessRef.current, expectedMoveStr);
+    const isCorrect =
+      !!userMatched &&
+      !!expectedMatched &&
+      userMatched.from === expectedMatched.from &&
+      userMatched.to === expectedMatched.to &&
+      (userMatched.promotion || '') === (expectedMatched.promotion || '');
 
-    let isCorrect = false;
-
-    if (userMatched && expectedMatched) {
-      // Direct legal move match (same origin, destination, and promotion)
-      isCorrect =
-        userMatched.from === expectedMatched.from &&
-        userMatched.to === expectedMatched.to &&
-        (userMatched.promotion || '') === (expectedMatched.promotion || '');
-    } else {
-      // Fallback string comparisons for edge-cases
-      const cleanUser = testMove.toLowerCase().replace(/[\s\-\#\+\!\?\=x]/g, '');
-      const cleanExp = expectedMoveStr.trim().toLowerCase().replace(/[\s\-\#\+\!\?\=x]/g, '');
-      isCorrect = cleanUser === cleanExp;
-    }
-
-    if (isCorrect && (userMatched || expectedMatched)) {
-      const moveToPlay = userMatched || expectedMatched!;
-      setLastMoveSquares({ from: moveToPlay.from, to: moveToPlay.to });
-      // Execute move on chess engine
+    if (isCorrect && userMatched) {
+      setLastMoveSquares({ from: userMatched.from, to: userMatched.to });
       try {
-        chessRef.current.move({
-          from: moveToPlay.from as any,
-          to: moveToPlay.to as any,
-          promotion: moveToPlay.promotion as any,
-        });
+        chessRef.current.move({ from: userMatched.from as any, to: userMatched.to as any, promotion: userMatched.promotion as any });
         setBoardFen(chessRef.current.fen());
-        playChessSound(moveToPlay.captured ? 'capture' : 'move');
+        playChessSound(userMatched.captured ? 'capture' : 'move');
       } catch (e) {
         console.warn('Could not execute player move:', e);
       }
-
       setUserMoveInput('');
       const nextStep = solutionStep + 1;
       setSolutionStep(nextStep);
-
-      // Check if puzzle is fully solved
       if (nextStep >= currentPuzzle.solution.length) {
-        handlePuzzleSolved();
+        handleReplaySolved();
         return true;
       }
-
-      // Play opponent automated reply if there are more moves in solution
       const opponentReply = currentPuzzle.solution[nextStep];
-      if (opponentReply) {
-        setTimeout(() => {
-          try {
-            const oppMatched = findMatchingLegalMove(chessRef.current, opponentReply);
-            if (oppMatched) {
-              setLastMoveSquares({ from: oppMatched.from, to: oppMatched.to });
-              chessRef.current.move({
-                from: oppMatched.from as any,
-                to: oppMatched.to as any,
-                promotion: oppMatched.promotion as any,
-              });
-              playChessSound(oppMatched.captured ? 'capture' : 'move');
-            } else {
-              chessRef.current.move(opponentReply);
-              playChessSound('capture');
-            }
-            setBoardFen(chessRef.current.fen());
-            setSolutionStep(nextStep + 1);
-
-            if (nextStep + 1 >= currentPuzzle.solution.length) {
-              handlePuzzleSolved();
-            }
-          } catch (e) {
-            console.warn('Could not execute opponent reply:', e);
+      setTimeout(() => {
+        try {
+          const oppMatched = findMatchingLegalMove(chessRef.current, opponentReply);
+          if (oppMatched) {
+            setLastMoveSquares({ from: oppMatched.from, to: oppMatched.to });
+            chessRef.current.move({ from: oppMatched.from as any, to: oppMatched.to as any, promotion: oppMatched.promotion as any });
+            playChessSound(oppMatched.captured ? 'capture' : 'move');
           }
-        }, 400);
-      }
-
-      setFeedback({
-        type: 'success',
-        text: `Best move (${moveToPlay.san})! Continue the combination...`,
-      });
-      setPetReaction('Excellent! Now find the following blow!');
+          setBoardFen(chessRef.current.fen());
+          setSolutionStep(nextStep + 1);
+          if (nextStep + 1 >= currentPuzzle.solution.length) handleReplaySolved();
+        } catch (e) {
+          console.warn('Could not execute opponent reply:', e);
+        }
+      }, 400);
+      setFeedback({ type: 'success', text: `Best move (${userMatched.san})! Continue the combination...` });
       return true;
+    }
+
+    const remainingLives = lives - 1;
+    setLives(remainingLives);
+    setAttempts((a) => a + 1);
+    playChessSound('quiz_wrong');
+    if (remainingLives > 0) {
+      setFeedback({
+        type: 'error',
+        text: `❌ Move "${userMatched ? userMatched.san : rawMove.trim()}" is not best. ${remainingLives} ${remainingLives === 1 ? 'chance' : 'chances'} remaining! Try again.`,
+      });
     } else {
-      const remainingLives = lives - 1;
-      setLives(remainingLives);
-      setAttempts((a) => a + 1);
-      playChessSound('quiz_wrong');
+      handleReplayFailed();
+    }
+    return false;
+  };
 
-      const playedName = userMatched ? userMatched.san : rawMove.trim();
+  /** A move on a live (counting) puzzle: shown at once, then confirmed or taken back by the server. */
+  const submitLiveMove = (rawMove: string): boolean => {
+    if (!attemptId || moveBusyRef.current) return false;
+    const raw = rawMove.trim();
+    if (!raw) return false;
 
-      if (remainingLives > 0) {
-        setFeedback({
-          type: 'error',
-          text: `❌ Move "${playedName}" is not best. ${remainingLives} ${
-            remainingLives === 1 ? 'chance' : 'chances'
-          } remaining! Try again.`,
-        });
-        setPetReaction(
-          remainingLives === 1
-            ? '⚠️ Final chance! Double-check king safety and undefended pieces.'
-            : `${remainingLives} chances left! Take your time to calculate all lines.`
-        );
-        return false;
-      } else {
-        // 0 lives left -> fail the puzzle
-        handlePuzzleFailed(false);
-        return false;
+    // A pawn reaching the last rank with no piece named: show a queen; the server uses the right one.
+    let local = raw;
+    if (/^[a-h][1-8][a-h][1-8]$/i.test(raw)) {
+      const piece = chessRef.current.get(raw.substring(0, 2).toLowerCase() as any);
+      if (piece && piece.type === 'p' && (raw[3] === '8' || raw[3] === '1')) local = `${raw}q`;
+    }
+    const m = findMatchingLegalMove(chessRef.current, local);
+    if (!m) {
+      setFeedback({ type: 'warn', text: 'That move is not legal in this position.' });
+      return false;
+    }
+
+    // Optimistic board update.
+    try {
+      chessRef.current.move({ from: m.from as any, to: m.to as any, promotion: m.promotion as any });
+    } catch {
+      return false;
+    }
+    setBoardFen(chessRef.current.fen());
+    setLastMoveSquares({ from: m.from, to: m.to });
+    setUserMoveInput('');
+    playChessSound(m.captured ? 'capture' : 'move');
+    moveBusyRef.current = true;
+    setMoveBusy(true);
+
+    const sentFor = attemptId;
+    (async () => {
+      let res = await attemptApi({ action: 'move', attemptId: sentFor, move: raw });
+      // The answer may be right but not saved yet (a database hiccup): the server keeps it and
+      // finishes on a retry, so retry a few times before telling the student.
+      for (let i = 0; i < 3 && !res.ok && SAVE_PENDING_CODES.includes(res.data?.code); i++) {
+        await new Promise((r) => setTimeout(r, 1000 * 2 ** i));
+        res = await attemptApi({ action: 'move', attemptId: sentFor, move: raw });
       }
+      moveBusyRef.current = false;
+      setMoveBusy(false);
+      handleVerdict(res, m.uci);
+    })();
+    return true;
+  };
+
+  const takeBackOptimisticMove = () => {
+    try {
+      chessRef.current.undo();
+    } catch {}
+    setBoardFen(chessRef.current.fen());
+    setLastMoveSquares({});
+  };
+
+  const handleVerdict = (res: { ok: boolean; data: any }, playedUci: string) => {
+    if (!res.ok) {
+      const code = res.data?.code;
+      if (SAVE_PENDING_CODES.includes(code)) {
+        setFeedback({
+          type: 'warn',
+          text: "Your move was checked, but your result couldn't be saved yet. Refresh this page — it will be saved automatically.",
+        });
+        return;
+      }
+      takeBackOptimisticMove();
+      if (code === 'attempt_not_found') {
+        setAttemptId(null);
+        setFeedback({ type: 'warn', text: 'This puzzle is no longer active. Load a new one to continue.' });
+      } else {
+        setFeedback({ type: 'error', text: res.data?.error || 'Could not check your move. Please try again.' });
+      }
+      return;
+    }
+
+    const d = res.data;
+    if (d.verdict === 'illegal') {
+      takeBackOptimisticMove();
+      setFeedback({ type: 'warn', text: 'That move is not legal in this position.' });
+      return;
+    }
+    if (d.verdict === 'finished') {
+      applyFinish(d.finish, d.stats);
+      return;
+    }
+
+    if (d.verdict === 'wrong') {
+      takeBackOptimisticMove();
+      playChessSound('quiz_wrong');
+      setLives(d.chancesLeft);
+      setAttempts((a) => a + 1);
+      if (d.finish) {
+        applyFinish(d.finish, d.stats);
+        return;
+      }
+      setFeedback({
+        type: 'error',
+        text: `❌ Move "${d.san}" is not best. ${d.chancesLeft} ${d.chancesLeft === 1 ? 'chance' : 'chances'} remaining! Try again.`,
+      });
+      setPetReaction(
+        d.chancesLeft === 1
+          ? '⚠️ Final chance! Double-check king safety and undefended pieces.'
+          : `${d.chancesLeft} chances left! Take your time to calculate all lines.`
+      );
+      return;
+    }
+
+    // correct — make the board match exactly what the server accepted (e.g. an under-promotion)
+    if (d.move && d.move.uci !== playedUci) {
+      takeBackOptimisticMove();
+      try {
+        chessRef.current.move({ from: d.move.from, to: d.move.to, promotion: d.move.promotion });
+        setBoardFen(chessRef.current.fen());
+        setLastMoveSquares({ from: d.move.from, to: d.move.to });
+      } catch {}
+    }
+    setSolutionStep((s) => s + (d.reply ? 2 : 1));
+
+    const finishAfterReply = () => {
+      if (d.finish) applyFinish(d.finish, d.stats);
+    };
+
+    if (d.reply) {
+      setTimeout(() => {
+        try {
+          chessRef.current.move({ from: d.reply.from, to: d.reply.to, promotion: d.reply.promotion });
+          setLastMoveSquares({ from: d.reply.from, to: d.reply.to });
+          setBoardFen(chessRef.current.fen());
+          playChessSound(d.reply.captured ? 'capture' : 'move');
+        } catch (e) {
+          console.warn('Could not execute opponent reply:', e);
+        }
+        finishAfterReply();
+      }, 400);
+    } else {
+      finishAfterReply();
+    }
+
+    if (!d.finish) {
+      setFeedback({ type: 'success', text: `Best move (${d.san})! Continue the combination...` });
+      setPetReaction('Excellent! Now find the following blow!');
     }
   };
 
+  // Handle a move from the board or the text box.
+  const checkMoveUci = (rawMove: string): boolean => {
+    if (!currentPuzzle || isSolved || isFailed || isReplayingSolution) return false;
+    if (!rawMove || !rawMove.trim()) return false;
+    if (attemptId) return submitLiveMove(rawMove);
+    return checkMoveLocal(rawMove);
+  };
+
   // Automated solution playback when puzzle fails or is forfeited
-  const playSolutionAnimation = (solutionMoves: string[]) => {
+  const playSolutionAnimation = (solutionMoves: string[], startFen?: string) => {
     clearAnimationInterval();
     setIsReplayingSolution(true);
     let currentPly = 0;
 
     try {
-      chessRef.current = new Chess(currentPuzzle!.fen);
+      chessRef.current = new Chess(startFen ?? currentPuzzle!.fen);
       setBoardFen(chessRef.current.fen());
       setStepReviewIndex(0);
     } catch {}
@@ -779,295 +841,115 @@ export default function StudentPuzzleTrainer() {
     }
   };
 
-  // On Complete Solve
-  const handlePuzzleSolved = async () => {
+  // The server has ended the puzzle (solved, out of chances, or given up) and applied the rules.
+  // Everything shown here — rating change, XP, streak, goal — is the server's answer.
+  const applyFinish = (fin: any, stats: any) => {
+    if (!fin) return;
+    const v = fin.view || {};
+    const solved = fin.result === 'solved';
+    const reveal = fin.reveal || {};
+    const line: string[] = Array.isArray(reveal.solution) ? reveal.solution : [];
+    const startFen: string = reveal.startFen;
+
+    applyStats(stats);
+    setAttemptId(null);
+    moveBusyRef.current = false;
+    setMoveBusy(false);
+
+    // From now on the board may show (and replay) the solution — the result is already decided.
+    setCurrentPuzzle((p) =>
+      p ? { ...p, solution: line, themes: reveal.themes || p.themes, explanation: reveal.explanation, title: p.title || reveal.title } : p
+    );
+    setSolutionFens(buildSolutionFens(startFen, line));
+    setRatingDelta(v.kind === 'first' ? v.ratingDelta : null);
+    setLadderOffset((prev) => (solved ? prev + 30 : Math.max(-500, prev - 50)));
+
+    const goalNote = v.goalJustReached
+      ? ` · 🏆 Daily goal reached! +${v.bonusXp} XP · ${v.streak}-day streak`
+      : '';
+
+    if (solved) {
+      setIsSolved(true);
+      playChessSound('victory');
+      setStepReviewIndex(line.length);
+      const secs = Math.max(1, Math.round((Date.now() - solveStartTime) / 1000));
+      let text: string;
+      if (v.kind === 'first') {
+        const reduced = v.tier !== 'clean' ? ' (reduced: mistakes or hints used)' : '';
+        text = `🎉 PUZZLE SOLVED in ${secs}s! (${v.ratingDelta >= 0 ? '+' : ''}${v.ratingDelta} ⭐, +${v.xpGain} XP)${reduced}${goalNote}`;
+      } else if (v.kind === 'review') {
+        text = v.reviewCleared
+          ? `✅ Review solved! +${v.xpGain} XP — this mistake is cleared from your list 🎯${goalNote}`
+          : v.xpGain > 0
+          ? `✅ Review solved! +${v.xpGain} XP — solve it again on another day to clear it.${goalNote}`
+          : `✅ Solved again today — solve it on a different day to clear it.`;
+      } else {
+        text = `🎉 PUZZLE SOLVED in ${secs}s! (Review practice: no rating or XP for puzzles you've solved before)`;
+      }
+      setFeedback({ type: 'success', text });
+      setPetReaction('Masterful tactical vision! Keep this winning streak alive!');
+    } else {
+      setIsFailed(true);
+      playChessSound('quiz_wrong');
+      const lost = v.kind === 'first' ? ` (${v.ratingDelta} ⭐)` : '';
+      setFeedback({
+        type: 'error',
+        text: fin.forfeit
+          ? `🏳️ Gave up${lost}. Solution is replaying on the board:`
+          : `❌ Out of chances! Puzzle failed${lost}. It's saved to your Review Mistakes list. Solution is replaying on the board:`,
+      });
+      setPetReaction("Don't worry! Analyzing missed tactics is how champions learn.");
+      playSolutionAnimation(line, startFen);
+    }
+  };
+
+  // Replay of a finished puzzle: nothing is recorded.
+  const handleReplaySolved = () => {
     setIsSolved(true);
     playChessSound('victory');
     setStepReviewIndex(currentPuzzle?.solution ? currentPuzzle.solution.length : 0);
-
-    const durationSec = Math.max(1, Math.round((Date.now() - solveStartTime) / 1000));
-    const accuracyVal = attempts === 1 ? 100 : Math.max(50, Math.round(100 / attempts));
-
-    if (currentPuzzle) {
-      setLadderOffset((prev) => prev + 30);
-      setTodaySolved((prev) => {
-        const nextCount = prev + 1;
-        if (nextCount >= 5) setDailyGoalAchieved(true);
-        return nextCount;
-      });
-      const recordRes = recordPuzzleAttempt(
-        currentPuzzle.id,
-        currentPuzzle.rating,
-        true,
-        currentPuzzle.themes,
-        { hintsUsed: hintLevel }
-      );
-      setStreak(recordRes.newStats.currentStreak);
-      setPuzzlesSolved(recordRes.newStats.totalSolved);
-      setPuzzlesAttempted(recordRes.newStats.totalAttempted);
-      setStudentRating(recordRes.newStats.tacticalRating);
-      setRatingDelta(recordRes.ratingDelta);
-      setMistakesQueue(recordRes.newStats.reviewMistakes || []);
-
-      setFeedback({
-        type: 'success',
-        text: `🎉 PUZZLE SOLVED in ${durationSec}s! (+${recordRes.ratingDelta} ⭐, +${recordRes.xpGain} XP)`,
-      });
-      setPetReaction('Masterful tactical vision! Keep this winning streak alive!');
-
-      if (practiceMode === 'daily') {
-        const stats = getStudentPuzzleStats();
-        stats.dailyChallengeSolvedDate = getTodayDateString();
-        stats.dailyChallengeSolvedPuzzleId = currentPuzzle.id;
-        saveStudentPuzzleStats(stats);
-      }
-
-      // Record real activity in database & save puzzle result with tactical stats
-      try {
-        recordStudentActivityAction({
-          activityType: practiceMode === 'daily' ? 'DAILY_PUZZLE' : 'PUZZLE',
-          activityId: currentPuzzle.id,
-          durationSeconds: durationSec,
-          result: 'SOLVED',
-          accuracy: accuracyVal,
-          metadata: {
-            puzzleRating: currentPuzzle.rating,
-            category: selectedCategory,
-            attempts,
-            themes: currentPuzzle.themes,
-            hintsUsed: hintLevel,
-          },
-        }).catch(() => {});
-
-        const syncRes = await fetch('/api/puzzles/result', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            puzzleId: currentPuzzle.id,
-            puzzleSource: currentPuzzle.source || 'LICHESS',
-            puzzleRating: currentPuzzle.rating,
-            puzzleThemes: currentPuzzle.themes,
-            solved: true,
-            attempts,
-            timeSeconds: durationSec,
-            accuracy: accuracyVal,
-            hintsUsed: hintLevel,
-            isDailyChallenge: practiceMode === 'daily',
-          }),
-        });
-
-        if (syncRes.ok) {
-          const sData = await syncRes.json();
-          if (typeof sData.tacticalRating === 'number') {
-            setStudentRating(sData.tacticalRating);
-            setRatingDelta(sData.ratingDelta);
-            setStreak(sData.streak);
-            setPuzzlesSolved(sData.puzzlesSolved);
-            setPuzzlesAttempted(sData.puzzlesAttempted);
-            setMistakesQueue(sData.reviewMistakes || []);
-            hydrateStatsFromDb({
-              tacticalRating: sData.tacticalRating,
-              totalSolved: sData.puzzlesSolved,
-              totalAttempted: sData.puzzlesAttempted,
-              currentStreak: sData.streak,
-              reviewMistakes: sData.reviewMistakes,
-            });
-            setFeedback({
-              type: 'success',
-              text: sData.alreadySolved
-                ? `🎉 PUZZLE SOLVED in ${durationSec}s! (Review practice: no duplicate XP)`
-                : `🎉 PUZZLE SOLVED in ${durationSec}s! (${sData.ratingDelta >= 0 ? '+' : ''}${sData.ratingDelta} ⭐, +${sData.xpGain} XP)`,
-            });
-          }
-        } else if (syncRes.status === 401) {
-          // Gracefully continue in guest/offline mode
-          setFeedback({
-            type: 'success',
-            text: `🎉 PUZZLE SOLVED in ${durationSec}s! (+${recordRes.ratingDelta} ⭐, +${recordRes.xpGain} XP saved locally)`,
-          });
-        }
-      } catch (err) {
-        console.warn('Could not sync puzzle result to database (offline/guest):', err);
-      }
-    }
+    setFeedback({ type: 'success', text: '🎉 Replay solved! (Practice only — it does not change your rating.)' });
   };
 
-  // On Puzzle Failed or Forfeited
-  const handlePuzzleFailed = async (isForfeit = false) => {
+  const handleReplayFailed = () => {
     if (!currentPuzzle) return;
-
     setIsFailed(true);
-    playChessSound('quiz_wrong');
-    setLadderOffset((prev) => Math.max(-500, prev - 50));
-
-    const durationSec = Math.max(1, Math.round((Date.now() - solveStartTime) / 1000));
-    const recordRes = recordPuzzleAttempt(
-      currentPuzzle.id,
-      currentPuzzle.rating,
-      false,
-      currentPuzzle.themes,
-      { isForfeit }
-    );
-
-    setStreak(0);
-    setStudentRating(recordRes.newStats.tacticalRating);
-    setRatingDelta(recordRes.ratingDelta);
-    setPuzzlesAttempted(recordRes.newStats.totalAttempted);
-    setMistakesQueue(recordRes.newStats.reviewMistakes || []);
-
-    setFeedback({
-      type: 'error',
-      text: isForfeit
-        ? `🏳️ Forfeited (${recordRes.ratingDelta} ⭐). Solution is replaying on the board:`
-        : `❌ Out of chances! Puzzle failed (${recordRes.ratingDelta} ⭐). Solution is replaying on the board:`,
-    });
-    setPetReaction('Don&apos;t worry! Analyzing missed tactics is how champions learn.');
-
-    try {
-      recordStudentActivityAction({
-        activityType: practiceMode === 'daily' ? 'DAILY_PUZZLE' : 'PUZZLE',
-        activityId: currentPuzzle.id,
-        durationSeconds: durationSec,
-        result: 'FAILED',
-        accuracy: 0,
-        metadata: {
-          puzzleRating: currentPuzzle.rating,
-          category: selectedCategory,
-          attempts,
-          themes: currentPuzzle.themes,
-          forfeit: isForfeit,
-        },
-      }).catch(() => {});
-
-      const syncRes = await fetch('/api/puzzles/result', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          puzzleId: currentPuzzle.id,
-          puzzleSource: currentPuzzle.source || 'LICHESS',
-          puzzleRating: currentPuzzle.rating,
-          puzzleThemes: currentPuzzle.themes,
-          solved: false,
-          attempts,
-          timeSeconds: durationSec,
-          accuracy: 0,
-          forfeit: isForfeit,
-        }),
-      });
-
-      if (syncRes.ok) {
-        const sData = await syncRes.json();
-        if (typeof sData.tacticalRating === 'number') {
-          setStudentRating(sData.tacticalRating);
-          setRatingDelta(sData.ratingDelta);
-          setStreak(sData.streak);
-          setPuzzlesSolved(sData.puzzlesSolved);
-          setPuzzlesAttempted(sData.puzzlesAttempted);
-          setMistakesQueue(sData.reviewMistakes || []);
-          hydrateStatsFromDb({
-            tacticalRating: sData.tacticalRating,
-            totalSolved: sData.puzzlesSolved,
-            totalAttempted: sData.puzzlesAttempted,
-            currentStreak: sData.streak,
-            reviewMistakes: sData.reviewMistakes,
-          });
-          setFeedback({
-            type: 'error',
-            text: isForfeit
-              ? `🏳️ Forfeited (${sData.ratingDelta} ⭐). Solution is replaying on the board:`
-              : `❌ Out of chances! Puzzle failed (${sData.ratingDelta} ⭐). Solution is replaying on the board:`,
-          });
-        }
-      }
-    } catch (err) {
-      console.error('Failed to sync failed puzzle to database:', err);
-    }
-
-    // Playback winning solution on the board
-    playSolutionAnimation(currentPuzzle.solution);
+    setFeedback({ type: 'error', text: '❌ Out of chances on the replay. Solution is replaying on the board:' });
+    playSolutionAnimation(currentPuzzle.solution, currentPuzzle.fen);
   };
 
-  // AI Coach Conceptual Clue Handler (No square highlighting on board)
-  const handleRequestHint = () => {
-    if (!currentPuzzle || isSolved || isFailed || isReplayingSolution || hintLevel > 0) return;
-    const currentExpected = currentPuzzle.solution[solutionStep];
-    if (!currentExpected) return;
-
-    setHintLevel(1);
-    // Deliberately keep board clean (no square highlight styles) to enforce independent board calculation
-
-    let clueText = '';
-    if (currentPuzzle.hint1) {
-      clueText = currentPuzzle.hint1;
-    } else if (currentPuzzle.explanation) {
-      clueText = currentPuzzle.explanation;
-    } else {
-      let fromSquare = '';
-      let toSquare = '';
-      const matchedExpected = findMatchingLegalMove(chessRef.current, currentExpected);
-      if (matchedExpected) {
-        fromSquare = matchedExpected.from;
-        toSquare = matchedExpected.to;
-      } else if (currentExpected.length >= 4) {
-        fromSquare = currentExpected.substring(0, 2);
-        toSquare = currentExpected.substring(2, 4);
-      }
-
-      let pieceName = 'piece';
-      if (fromSquare) {
-        try {
-          const piece = chessRef.current.get(fromSquare as any);
-          if (piece) {
-            const names: Record<string, string> = {
-              p: 'pawn',
-              n: 'Knight',
-              b: 'Bishop',
-              r: 'Rook',
-              q: 'Queen',
-              k: 'King',
-            };
-            pieceName = names[piece.type] || 'piece';
-          }
-        } catch {}
-      }
-
-      const themes = (currentPuzzle.themes || []).map((t) => t.toLowerCase());
-
-      if (themes.some((t) => t.includes('mate'))) {
-        clueText = `Notice the enemy King's limited escape routes. Look for a forcing check that sets up a mating net or exploits a trapped back rank!`;
-      } else if (themes.includes('fork')) {
-        clueText = `Search for a double attack (fork) where your ${pieceName} can attack two vulnerable enemy pieces at the same time!`;
-      } else if (themes.includes('pin')) {
-        clueText = `Look for an enemy piece that is pinned to their King or Queen and cannot move without fatal loss.`;
-      } else if (themes.includes('skewer')) {
-        clueText = `Notice high-value enemy pieces aligned on the same file, rank, or diagonal. Can you attack the front piece to win the piece behind it?`;
-      } else if (themes.includes('discoveredattack')) {
-        clueText = `Moving your ${pieceName} creates an ambush — look for the piece hidden behind it that delivers a discovered threat!`;
-      } else if (themes.includes('hangingpiece')) {
-        clueText = `Scan the board for loose, undefended enemy pieces. One of their pieces has zero defenders!`;
-      } else if (themes.includes('sacrifice')) {
-        clueText = `Consider a bold sacrifice to break open opponent's shelter and initiate a decisive breakthrough.`;
-      } else {
-        let isCapture = false;
-        if (toSquare) {
-          try {
-            isCapture = !!chessRef.current.get(toSquare as any);
-          } catch {}
-        }
-
-        if (isCapture) {
-          clueText = `Look for a tactical capture with your ${pieceName} that eliminates an essential defender or wins key material.`;
-        } else {
-          clueText = `Examine forcing checks and active maneuvers with your ${pieceName} that create unstoppable threats.`;
-        }
-      }
+  // "Give Up" on a live puzzle: the server counts it as a failed attempt and shows the answer.
+  const handleGiveUp = async () => {
+    if (!currentPuzzle) return;
+    if (!attemptId) {
+      handleReplayFailed();
+      return;
     }
+    const res = await attemptApi({ action: 'giveup', attemptId });
+    if (!res.ok) {
+      if (res.data?.code === 'attempt_not_found') setAttemptId(null);
+      setFeedback({ type: 'error', text: res.data?.error || 'Could not give up this puzzle. Please try again.' });
+      return;
+    }
+    applyFinish(res.data.finish, res.data.stats);
+  };
 
-    setFeedback({
-      type: 'warn',
-      text: `🧠 AI Coach Clue: ${clueText}`,
-    });
-    setPetReaction(`Coach says: &ldquo;${clueText}&rdquo;`);
+  // AI Coach clue: asked of the server (it counts as a hint towards the reward, and never gives the move).
+  const handleRequestHint = async () => {
+    if (!currentPuzzle || isSolved || isFailed || isReplayingSolution || hintLevel > 0) return;
+    if (!attemptId) {
+      setFeedback({ type: 'warn', text: 'Hints are only available on puzzles that count towards your rating.' });
+      return;
+    }
+    const res = await attemptApi({ action: 'hint', attemptId });
+    if (!res.ok) {
+      if (res.data?.code === 'attempt_not_found') setAttemptId(null);
+      setFeedback({ type: 'error', text: res.data?.error || 'Could not get a hint right now.' });
+      return;
+    }
+    setHintLevel(Math.min(2, res.data.level) as 1 | 2);
+    setFeedback({ type: 'warn', text: `🧠 AI Coach Clue: ${res.data.hint}` });
+    setPetReaction(`Coach says: “${res.data.hint}”`);
   };
 
   // Piece drop handler on board
@@ -1103,25 +985,10 @@ export default function StudentPuzzleTrainer() {
       return;
     }
 
-    const targetMatchRating = Math.max(400, studentRating + ladderOffset);
-
-    if (practiceMode === 'daily') {
-      setPracticeMode('unlimited');
-      setCategoryIndex((prev) => prev + 1);
-      fetchPuzzle('unlimited', selectedCategory, categoryIndex + 1, targetMatchRating);
-    } else if (practiceMode === 'mistakes') {
-      setCategoryIndex((prev) => prev + 1);
-      fetchPuzzle('mistakes', selectedCategory, categoryIndex + 1, targetMatchRating);
-    } else if (practiceMode === 'theme') {
-      setCategoryIndex((prev) => prev + 1);
-      fetchPuzzle('theme', selectedCategory, categoryIndex + 1, targetMatchRating, selectedTheme);
-    } else if (practiceMode === 'rating') {
-      setCategoryIndex((prev) => prev + 1);
-      fetchPuzzle('rating', selectedCategory, categoryIndex + 1, targetMatchRating, undefined, difficultyTier);
-    } else {
-      setCategoryIndex((prev) => prev + 1);
-      fetchPuzzle('unlimited', selectedCategory, categoryIndex + 1, targetMatchRating);
-    }
+    // The effect that follows these state changes asks the server for the next puzzle.
+    if (practiceMode === 'daily') setPracticeMode('unlimited');
+    setCategoryIndex((prev) => prev + 1);
+    bump();
   };
 
   const coachAvatarState: CoachAvatarState = isSolved
@@ -1163,12 +1030,7 @@ export default function StudentPuzzleTrainer() {
                 const newMode = m.id as TrainerMode;
                 setPracticeMode(newMode);
                 setCategoryIndex(0);
-                const r = Math.max(400, studentRating + ladderOffset);
-                if (newMode === 'daily')    fetchPuzzle('daily',     selectedCategory, 0, r);
-                if (newMode === 'unlimited') fetchPuzzle('unlimited', selectedCategory, 0, r);
-                if (newMode === 'theme')    fetchPuzzle('unlimited', selectedCategory, 0, r, selectedTheme);
-                if (newMode === 'rating')   fetchPuzzle('unlimited', selectedCategory, 0, r, undefined, difficultyTier);
-                if (newMode === 'mistakes') fetchPuzzle('mistakes',  selectedCategory, 0, r);
+                bump();
               }}
               className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-1.5 border ${
                 active ? colorMap[m.color] : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border-slate-700'
@@ -1195,7 +1057,7 @@ export default function StudentPuzzleTrainer() {
                   onClick={() => {
                     setSelectedTheme(th.id);
                     setCategoryIndex(0);
-                    fetchPuzzle('theme', selectedCategory, 0, Math.max(400, studentRating + ladderOffset), th.id);
+                    bump();
                   }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 border ${
                     active
@@ -1226,7 +1088,7 @@ export default function StudentPuzzleTrainer() {
                   onClick={() => {
                     setDifficultyTier(tier.id as any);
                     setCategoryIndex(0);
-                    fetchPuzzle('rating', selectedCategory, 0, Math.max(400, studentRating + ladderOffset), undefined, tier.id as any);
+                    bump();
                   }}
                   className={`p-3 rounded-xl text-center transition-all border flex flex-col items-center gap-1 ${
                     active
@@ -1255,7 +1117,7 @@ export default function StudentPuzzleTrainer() {
                 onClick={() => {
                   setSelectedCategory(cat);
                   setCategoryIndex(0);
-                  fetchPuzzle('unlimited', cat, 0, Math.max(400, studentRating + ladderOffset));
+                  bump();
                 }}
                 className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all border ${
                   selectedCategory === cat
@@ -1275,7 +1137,7 @@ export default function StudentPuzzleTrainer() {
                 const t = e.target.value;
                 setSelectedTheme(t);
                 setCategoryIndex(0);
-                fetchPuzzle('unlimited', selectedCategory, 0, Math.max(400, studentRating + ladderOffset), t);
+                bump();
               }}
               className="bg-transparent text-xs font-semibold text-amber-300 focus:outline-none cursor-pointer"
             >
@@ -1728,7 +1590,7 @@ export default function StudentPuzzleTrainer() {
                 type="button"
                 onClick={() => {
                   setShowForfeitModal(false);
-                  handlePuzzleFailed(true);
+                  handleGiveUp();
                 }}
                 className="px-3.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-bold transition"
               >

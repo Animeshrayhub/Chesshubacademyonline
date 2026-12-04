@@ -19,6 +19,7 @@
     "test:e2e:report": "playwright show-report playwright/reports/html",
     "test:unit": "vitest run",
     "test:classroom": "node tests/harness/classroom/run-all.mjs",
+    "test:puzzles:browser": "node tests/harness/puzzles/run-all.mjs",
     "test:security": "node tests/security/run-auth-integration.mjs"
   },
   "keywords": [],

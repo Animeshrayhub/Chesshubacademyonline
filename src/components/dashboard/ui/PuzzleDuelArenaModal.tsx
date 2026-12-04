@@ -19,7 +19,7 @@ const DUEL_PUZZLES = [
 export default function PuzzleDuelArenaModal({
   isOpen,
   onClose,
-  studentName = 'Aarav Sharma',
+  studentName = 'You',
 }: PuzzleDuelArenaModalProps) {
   const [currentIdx, setCurrentIdx] = useState(0);
   const [userScore, setUserScore] = useState(0);

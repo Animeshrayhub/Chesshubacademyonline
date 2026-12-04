@@ -9,78 +9,154 @@ import type { DbPuzzleResult, PuzzleResult, StudentPuzzleStats } from './types';
 
 // ─── Save Puzzle Result ───────────────────────────────────────────────────────
 
-/**
- * Upserts a puzzle result for a student.
- * Uses the unique index (student_id, puzzle_id, day) to deduplicate.
- * If the student re-attempts the same daily puzzle, the row is updated.
- */
-export async function savePuzzleResult(
-  studentProfileId: string,
-  result: PuzzleResult
-): Promise<Result<{ id: string }>> {
-  try {
-    const admin = createSupabaseAdmin();
+type AdminLike = ReturnType<typeof createSupabaseAdmin>;
 
-    const { data, error } = await admin
+/** [start, end) of the UTC day containing `when` — the day the table's unique index groups by. */
+function utcDayRange(when: Date): { start: string; end: string } {
+  const start = new Date(Date.UTC(when.getUTCFullYear(), when.getUTCMonth(), when.getUTCDate()));
+  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+  return { start: start.toISOString(), end: end.toISOString() };
+}
+
+/**
+ * Records one result row for (student, puzzle, day).
+ *
+ * The table has a unique index per (student, puzzle, day). The old code tried to UPSERT on that
+ * expression, which PostgREST cannot do, so it always fell back to a plain insert — and a second
+ * result for the same puzzle on the same day (fail, then solve) hit the index and the whole
+ * request failed, so the student's stats were never updated. Here the day's row is found in code
+ * and updated: a solved row is never turned back into a failed one, and the attempts add up.
+ */
+export async function saveResultRow(
+  admin: AdminLike,
+  studentProfileId: string,
+  result: PuzzleResult,
+  now: Date = new Date()
+): Promise<Result<{ id: string }>> {
+  const { start, end } = utcDayRange(now);
+
+  const findToday = async () => {
+    const { data } = await admin
       .from('puzzle_results')
-      .upsert(
-        {
-          student_id: studentProfileId,
-          puzzle_source: result.puzzleSource,
-          puzzle_id: result.puzzleId,
-          puzzle_rating: result.puzzleRating ?? null,
-          puzzle_themes: result.puzzleThemes ?? [],
-          solved: result.solved,
-          attempts: result.attempts,
-          time_seconds: result.timeSeconds,
-          accuracy: result.accuracy,
-          solved_at: new Date().toISOString(),
-        },
-        {
-          onConflict: 'student_id,puzzle_id,date_trunc(\'day\', solved_at)',
-          ignoreDuplicates: false,
-        }
-      )
+      .select('id, solved, attempts')
+      .eq('student_id', studentProfileId)
+      .eq('puzzle_id', result.puzzleId)
+      .gte('solved_at', start)
+      .lt('solved_at', end)
+      .limit(1);
+    return (data && data[0]) || null;
+  };
+
+  const updateExisting = async (existing: { id: string; solved: boolean; attempts: number }) => {
+    const patch: Record<string, any> = {
+      solved: !!existing.solved || result.solved,
+      attempts: Math.max(1, (existing.attempts || 1) + Math.max(1, result.attempts || 1)),
+      solved_at: now.toISOString(),
+    };
+    if (result.solved) {
+      patch.time_seconds = result.timeSeconds;
+      patch.accuracy = result.accuracy;
+    }
+    const { error } = await admin.from('puzzle_results').update(patch).eq('id', existing.id);
+    if (error) return { success: false as const, error: new DatabaseError('Failed to update puzzle result', error) };
+    return { success: true as const, data: { id: existing.id } };
+  };
+
+  try {
+    const existing = await findToday();
+    if (existing) return await updateExisting(existing);
+
+    const { data: inserted, error: insertErr } = await admin
+      .from('puzzle_results')
+      .insert({
+        student_id: studentProfileId,
+        puzzle_source: result.puzzleSource,
+        puzzle_id: result.puzzleId,
+        puzzle_rating: result.puzzleRating ?? null,
+        puzzle_themes: result.puzzleThemes ?? [],
+        solved: result.solved,
+        attempts: Math.max(1, result.attempts || 1),
+        time_seconds: result.timeSeconds,
+        accuracy: result.accuracy,
+        solved_at: now.toISOString(),
+      })
       .select('id')
       .single();
 
-    if (error || !data) {
-      // Fallback: plain insert if upsert fails due to constraint naming
-      const { data: inserted, error: insertErr } = await admin
-        .from('puzzle_results')
-        .insert({
-          student_id: studentProfileId,
-          puzzle_source: result.puzzleSource,
-          puzzle_id: result.puzzleId,
-          puzzle_rating: result.puzzleRating ?? null,
-          puzzle_themes: result.puzzleThemes ?? [],
-          solved: result.solved,
-          attempts: result.attempts,
-          time_seconds: result.timeSeconds,
-          accuracy: result.accuracy,
-        })
-        .select('id')
-        .single();
-
-      if (insertErr || !inserted) {
-        return {
-          success: false,
-          error: new DatabaseError('Failed to save puzzle result', insertErr),
-        };
+    if (insertErr || !inserted) {
+      // Lost a race with another request that inserted the same day's row: update that one.
+      if (insertErr && (insertErr as any).code === '23505') {
+        const again = await findToday();
+        if (again) return await updateExisting(again);
       }
-
-      return { success: true, data: { id: inserted.id } };
+      return { success: false, error: new DatabaseError('Failed to save puzzle result', insertErr) };
     }
-
-    return { success: true, data: { id: data.id } };
+    return { success: true, data: { id: inserted.id } };
   } catch (error) {
     if (error instanceof BaseError) return { success: false, error };
     return {
       success: false,
-      error: new InternalServerError(
-        error instanceof Error ? error.message : 'Unknown error'
-      ),
+      error: new InternalServerError(error instanceof Error ? error.message : 'Unknown error'),
     };
+  }
+}
+
+/** Saves a result for a student (kept for existing callers). */
+export async function savePuzzleResult(
+  studentProfileId: string,
+  result: PuzzleResult
+): Promise<Result<{ id: string }>> {
+  return saveResultRow(createSupabaseAdmin(), studentProfileId, result);
+}
+
+// ─── History (first attempt? solved before?) ─────────────────────────────────
+
+export interface PuzzleHistory {
+  /** How many result rows exist for this student and puzzle. */
+  rows: number;
+  everSolved: boolean;
+}
+
+export async function readPuzzleHistory(
+  admin: AdminLike,
+  studentProfileId: string,
+  puzzleId: string
+): Promise<Result<PuzzleHistory>> {
+  try {
+    const { data, error } = await admin
+      .from('puzzle_results')
+      .select('id, solved')
+      .eq('student_id', studentProfileId)
+      .eq('puzzle_id', puzzleId)
+      .limit(100);
+    if (error) return { success: false, error: new DatabaseError('Failed to read puzzle history', error) };
+    const rows = (data as Array<{ solved: boolean }>) || [];
+    return { success: true, data: { rows: rows.length, everSolved: rows.some((r) => r.solved) } };
+  } catch (error) {
+    return {
+      success: false,
+      error: new InternalServerError(error instanceof Error ? error.message : 'Unknown error'),
+    };
+  }
+}
+
+/** Ids of puzzles the student has solved (most recent first), so they are never served again. */
+export async function readSolvedPuzzleIds(
+  admin: AdminLike,
+  studentProfileId: string,
+  limit = 3000
+): Promise<Set<string>> {
+  try {
+    const { data } = await admin
+      .from('puzzle_results')
+      .select('puzzle_id')
+      .eq('student_id', studentProfileId)
+      .eq('solved', true)
+      .order('solved_at', { ascending: false })
+      .limit(limit);
+    return new Set(((data as Array<{ puzzle_id: string }>) || []).map((r) => r.puzzle_id));
+  } catch {
+    return new Set();
   }
 }
 

@@ -1,5 +1,6 @@
 import { createSupabaseAdmin } from '../supabase/admin';
-import { parseStudentStats, serializeStudentStats } from '../students/stats';
+import { parseStudentStats } from '../students/stats';
+import { updateStudentStats, NO_CHANGE } from '../students/statsStore';
 
 export interface StreakMilestone {
   days: number;
@@ -120,6 +121,8 @@ export async function calculateAndProtectStreak(studentProfileId: string): Promi
   let streak = stats.loginStreak && stats.loginStreak > 0 ? stats.loginStreak : 0;
   let shields = stats.shields;
   let xp = stats.xp;
+  const xpBefore = xp;
+  const shieldsBefore = shields;
 
   // Add today to active dateSet right away
   dateSet.add(todayIso);
@@ -168,19 +171,23 @@ export async function calculateAndProtectStreak(studentProfileId: string): Promi
       }
     }
 
-    // Save updated stats to DB
-    stats.xp = xp;
-    stats.shields = shields;
-    stats.loginStreak = streak;
-    stats.lastLoginDate = todayIso;
-    stats.loginDates = Array.from(new Set([...(stats.loginDates || []), todayIso]));
-    stats.milestonesClaimed = claimed;
-
-    const newNotes = serializeStudentStats(notes, stats);
-    await admin
-      .from('student_profiles')
-      .update({ notes: newNotes })
-      .eq('id', studentProfileId);
+    // Save to the DB conflict-safely: re-apply OUR login changes on top of the freshest stats, so
+    // XP a puzzle added a moment ago is kept, and a second tab racing the same first login of the
+    // day cannot award the login bonus twice.
+    const saved = await updateStudentStats(admin, studentProfileId, (fresh) => {
+      if (fresh.lastLoginDate === todayIso) return NO_CHANGE; // someone else already recorded today
+      fresh.xp = Math.max(0, fresh.xp + (xp - xpBefore));
+      fresh.shields = Math.max(0, fresh.shields + (shields - shieldsBefore));
+      fresh.loginStreak = streak;
+      fresh.lastLoginDate = todayIso;
+      fresh.loginDates = Array.from(new Set([...(fresh.loginDates || []), todayIso]));
+      fresh.milestonesClaimed = Array.from(new Set([...(fresh.milestonesClaimed || []), ...claimed]));
+      return undefined;
+    });
+    if (saved.ok) {
+      xp = saved.stats.xp;
+      shields = saved.stats.shields;
+    }
 
     // Record verified student activity
     if (profile?.user_id) {

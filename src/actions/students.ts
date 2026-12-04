@@ -50,7 +50,7 @@ export async function buyCompanionGearAction(gearId: string, costXp: number) {
   try {
     const { getCurrentUser } = await import('@/lib/supabase/auth');
     const { createSupabaseAdmin } = await import('@/lib/supabase/admin');
-    const { parseStudentStats, serializeStudentStats } = await import('@/lib/students/stats');
+    const { updateStudentStats, NO_CHANGE } = await import('@/lib/students/statsStore');
 
     const user = await getCurrentUser();
     if (!user) return { success: false, error: 'Unauthorized' };
@@ -63,51 +63,55 @@ export async function buyCompanionGearAction(gearId: string, costXp: number) {
     const admin = createSupabaseAdmin();
     const { data: profile } = await admin
       .from('student_profiles')
-      .select('id, notes')
+      .select('id')
       .eq('user_id', user.id)
       .maybeSingle();
 
     if (!profile) return { success: false, error: 'Student profile not found' };
 
-    const stats = parseStudentStats(profile.notes);
-    const unlocked = stats.unlockedGear || ['none'];
+    // Conflict-safe: XP earned from a puzzle at the same moment is never overwritten by the purchase.
+    let alreadyOwned = false;
+    let shortOfXp: number | null = null;
+    const upd = await updateStudentStats(admin, profile.id, (stats) => {
+      alreadyOwned = false;
+      shortOfXp = null;
+      const unlocked = stats.unlockedGear || ['none'];
 
-    if (unlocked.includes(gearId)) {
-      // Already unlocked! Just equip
+      if (unlocked.includes(gearId)) {
+        // Already unlocked! Just equip
+        alreadyOwned = true;
+        stats.equippedGear = gearId;
+        return undefined;
+      }
+      if (stats.xp < costXp) {
+        shortOfXp = stats.xp;
+        return NO_CHANGE;
+      }
+      // Deduct real XP
+      stats.xp = Math.max(0, stats.xp - costXp);
+      stats.unlockedGear = Array.from(new Set([...unlocked, gearId]));
       stats.equippedGear = gearId;
-      const newNotes = serializeStudentStats(profile.notes, stats);
-      await admin.from('student_profiles').update({ notes: newNotes }).eq('id', profile.id);
-      revalidatePath('/dashboard/student');
+      return undefined;
+    });
+
+    if (!upd.ok) return { success: false, error: 'Failed to update student profile.' };
+
+    if (shortOfXp !== null) {
+      return {
+        success: false,
+        error: `Insufficient XP! You have ${shortOfXp} XP, but this gear costs ${costXp} XP. Solve more puzzles or minigames to earn XP!`,
+      };
+    }
+
+    revalidatePath('/dashboard/student');
+    const stats = upd.stats;
+    if (alreadyOwned) {
       return {
         success: true,
         alreadyOwned: true,
         data: { xp: stats.xp, equippedGear: stats.equippedGear, unlockedGear: stats.unlockedGear },
       };
     }
-
-    if (stats.xp < costXp) {
-      return {
-        success: false,
-        error: `Insufficient XP! You have ${stats.xp} XP, but this gear costs ${costXp} XP. Solve more puzzles or minigames to earn XP!`,
-      };
-    }
-
-    // Deduct real XP
-    stats.xp = Math.max(0, stats.xp - costXp);
-    stats.unlockedGear = Array.from(new Set([...unlocked, gearId]));
-    stats.equippedGear = gearId;
-
-    const newNotes = serializeStudentStats(profile.notes, stats);
-    const { error: updateErr } = await admin
-      .from('student_profiles')
-      .update({ notes: newNotes })
-      .eq('id', profile.id);
-
-    if (updateErr) {
-      return { success: false, error: 'Failed to update student profile.' };
-    }
-
-    revalidatePath('/dashboard/student');
     return {
       success: true,
       data: {
@@ -125,7 +129,7 @@ export async function equipCompanionGearAction(gearId: string) {
   try {
     const { getCurrentUser } = await import('@/lib/supabase/auth');
     const { createSupabaseAdmin } = await import('@/lib/supabase/admin');
-    const { parseStudentStats, serializeStudentStats } = await import('@/lib/students/stats');
+    const { updateStudentStats, NO_CHANGE } = await import('@/lib/students/statsStore');
 
     const user = await getCurrentUser();
     if (!user) return { success: false, error: 'Unauthorized' };
@@ -133,22 +137,25 @@ export async function equipCompanionGearAction(gearId: string) {
     const admin = createSupabaseAdmin();
     const { data: profile } = await admin
       .from('student_profiles')
-      .select('id, notes')
+      .select('id')
       .eq('user_id', user.id)
       .maybeSingle();
 
     if (!profile) return { success: false, error: 'Student profile not found' };
 
-    const stats = parseStudentStats(profile.notes);
-    const unlocked = stats.unlockedGear || ['none'];
-
-    if (gearId !== 'none' && !unlocked.includes(gearId)) {
-      return { success: false, error: 'You do not own this gear yet!' };
-    }
-
-    stats.equippedGear = gearId;
-    const newNotes = serializeStudentStats(profile.notes, stats);
-    await admin.from('student_profiles').update({ notes: newNotes }).eq('id', profile.id);
+    let notOwned = false;
+    const upd = await updateStudentStats(admin, profile.id, (stats) => {
+      notOwned = false;
+      const unlocked = stats.unlockedGear || ['none'];
+      if (gearId !== 'none' && !unlocked.includes(gearId)) {
+        notOwned = true;
+        return NO_CHANGE;
+      }
+      stats.equippedGear = gearId;
+      return undefined;
+    });
+    if (notOwned) return { success: false, error: 'You do not own this gear yet!' };
+    if (!upd.ok) return { success: false, error: 'Failed to equip gear' };
 
     revalidatePath('/dashboard/student');
     return { success: true, data: { equippedGear: gearId } };
@@ -161,7 +168,7 @@ export async function equipCompanionPetAction(petId: string) {
   try {
     const { getCurrentUser } = await import('@/lib/supabase/auth');
     const { createSupabaseAdmin } = await import('@/lib/supabase/admin');
-    const { parseStudentStats, serializeStudentStats } = await import('@/lib/students/stats');
+    const { updateStudentStats } = await import('@/lib/students/statsStore');
 
     const user = await getCurrentUser();
     if (!user) return { success: false, error: 'Unauthorized' };
@@ -169,16 +176,16 @@ export async function equipCompanionPetAction(petId: string) {
     const admin = createSupabaseAdmin();
     const { data: profile } = await admin
       .from('student_profiles')
-      .select('id, notes')
+      .select('id')
       .eq('user_id', user.id)
       .maybeSingle();
 
     if (!profile) return { success: false, error: 'Student profile not found' };
 
-    const stats = parseStudentStats(profile.notes);
-    stats.equippedPet = petId;
-    const newNotes = serializeStudentStats(profile.notes, stats);
-    await admin.from('student_profiles').update({ notes: newNotes }).eq('id', profile.id);
+    const upd = await updateStudentStats(admin, profile.id, (stats) => {
+      stats.equippedPet = petId;
+    });
+    if (!upd.ok) return { success: false, error: 'Failed to switch pet' };
 
     revalidatePath('/dashboard/student');
     return { success: true, data: { equippedPet: petId } };
@@ -191,28 +198,50 @@ export async function awardPlaygroundXpAction(xpAmount: number, challengeName: s
   try {
     const { getCurrentUser } = await import('@/lib/supabase/auth');
     const { createSupabaseAdmin } = await import('@/lib/supabase/admin');
-    const { parseStudentStats, serializeStudentStats } = await import('@/lib/students/stats');
+    const { updateStudentStats, NO_CHANGE } = await import('@/lib/students/statsStore');
+    const { dayKey } = await import('@/lib/puzzles/rules');
     const { recordStudentActivity } = await import('@/lib/activity');
 
     const user = await getCurrentUser();
     if (!user) return { success: false, error: 'Unauthorized' };
 
-    const safeXp = Math.min(50, Math.max(5, xpAmount)); // safe bounded XP award
+    // SECURITY: the amount comes from the browser. Bound it (a NaN must not poison the stats) AND
+    // cap what one student can earn from the playground per day, so it cannot be farmed by
+    // calling this action in a loop.
+    const requested = Number.isFinite(xpAmount) ? Math.floor(xpAmount) : 0;
+    const safeXp = Math.min(50, Math.max(5, requested));
+    const PLAYGROUND_DAILY_XP_CAP = 100;
 
     const admin = createSupabaseAdmin();
     const { data: profile } = await admin
       .from('student_profiles')
-      .select('id, notes')
+      .select('id')
       .eq('user_id', user.id)
       .maybeSingle();
 
     if (!profile) return { success: false, error: 'Student profile not found' };
 
-    const stats = parseStudentStats(profile.notes);
-    stats.xp += safeXp;
+    let awarded = 0;
+    const upd = await updateStudentStats(admin, profile.id, (stats) => {
+      const today = dayKey();
+      const used = stats.playgroundXpDate === today ? stats.playgroundXpToday || 0 : 0;
+      awarded = Math.max(0, Math.min(safeXp, PLAYGROUND_DAILY_XP_CAP - used));
+      if (awarded <= 0) return NO_CHANGE;
+      stats.playgroundXpDate = today;
+      stats.playgroundXpToday = used + awarded;
+      stats.xp += awarded;
+      return undefined;
+    });
+    if (!upd.ok) return { success: false, error: 'Could not save your XP. Please try again.' };
 
-    const newNotes = serializeStudentStats(profile.notes, stats);
-    await admin.from('student_profiles').update({ notes: newNotes }).eq('id', profile.id);
+    if (awarded <= 0) {
+      return {
+        success: true,
+        capped: true,
+        data: { xp: upd.stats.xp, awarded: 0 },
+        message: "You've earned today's playground XP. Come back tomorrow!",
+      };
+    }
 
     // Record activity
     await recordStudentActivity({
@@ -220,12 +249,12 @@ export async function awardPlaygroundXpAction(xpAmount: number, challengeName: s
       activityType: 'PRACTICE',
       durationSeconds: 25,
       result: 'COMPLETED',
-      score: safeXp,
+      score: awarded,
       metadata: { challenge: challengeName },
     });
 
     revalidatePath('/dashboard/student');
-    return { success: true, data: { xp: stats.xp, awarded: safeXp } };
+    return { success: true, data: { xp: upd.stats.xp, awarded } };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Failed to award playground XP' };
   }

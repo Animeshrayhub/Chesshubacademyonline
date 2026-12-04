@@ -2,8 +2,7 @@ import React from 'react';
 import { redirect } from 'next/navigation';
 import PageHeader from '@/components/dashboard/ui/PageHeader';
 import { getCurrentUser } from '@/lib/supabase/auth';
-import { getAcademyLeaderboard } from '@/lib/students/leaderboard';
-import { buildDynamicAcademyCohort } from '@/lib/students/leaderboardSimulation';
+import { getAcademyLeaderboard, emptyLeaderboard } from '@/lib/students/leaderboard';
 import StudentLeaderboardHub from '@/features/student/StudentLeaderboardHub';
 
 export const dynamic = 'force-dynamic';
@@ -15,23 +14,8 @@ export default async function StudentLeaderboardPage() {
   }
 
   const res = await getAcademyLeaderboard(user.id);
-  const data = res.success && res.data ? res.data : (() => {
-    const sim = buildDynamicAcademyCohort([], user.id);
-    return {
-      entries: {
-        xp: [],
-        tactics: [],
-        homework: [],
-        rating: [],
-      },
-      divisions: sim.divisions,
-      tickerEvents: sim.tickerEvents,
-      seasonInfo: sim.seasonInfo,
-      yourStanding: null,
-      totalStudents: 0,
-      lastUpdated: new Date().toISOString(),
-    };
-  })();
+  // If the data cannot be loaded, show an honest empty board — never invented students.
+  const data = res.success && res.data ? res.data : emptyLeaderboard();
 
   return (
     <div className="space-y-6">

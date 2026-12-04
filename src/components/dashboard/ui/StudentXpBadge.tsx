@@ -2,7 +2,6 @@
 
 import React, { useState, useEffect } from 'react';
 import { calculateStudentRank } from '@/lib/gamification/xpService';
-import { getStudentPuzzleStats } from '@/lib/puzzles/progress';
 
 interface StudentXpBadgeProps {
   totalXp?: number;
@@ -25,20 +24,6 @@ export default function StudentXpBadge({
   useEffect(() => {
     setDisplayStreak(streakDays);
   }, [streakDays]);
-
-  useEffect(() => {
-    try {
-      const local = getStudentPuzzleStats();
-      if (local) {
-        if (local.currentStreak > displayStreak) {
-          setDisplayStreak(local.currentStreak);
-        }
-        if (local.xp > displayXp) {
-          setDisplayXp(local.xp);
-        }
-      }
-    } catch {}
-  }, []);
 
   const rank = calculateStudentRank(displayXp);
 

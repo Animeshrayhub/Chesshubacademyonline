@@ -2,7 +2,6 @@
 
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
-import { getStudentPuzzleStats } from '@/lib/puzzles/progress';
 import { STREAK_MILESTONES } from '@/lib/puzzles/properties';
 
 interface DailyStreakWidgetProps {
@@ -91,18 +90,6 @@ export default function DailyStreakWidget({
   useEffect(() => {
     setActiveDates(solvedDates);
   }, [solvedDates]);
-
-  // Client hydration check
-  useEffect(() => {
-    try {
-      const local = getStudentPuzzleStats();
-      if (local) {
-        if (local.currentStreak > streak) setStreak(local.currentStreak);
-        if (local.xp > xp) setXp(local.xp);
-        if (local.todaySolvedCount > 0) setSolved(true);
-      }
-    } catch {}
-  }, []);
 
   // Listen for real-time XP changes across the app
   useEffect(() => {

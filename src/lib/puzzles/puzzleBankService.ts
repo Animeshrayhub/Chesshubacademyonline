@@ -528,3 +528,29 @@ export async function deletePuzzleBankEntry(id: string): Promise<Result<void>> {
 
   return { success: true, data: undefined };
 }
+
+/**
+ * Looks one puzzle up by its EXACT id (database first, then the local custom/seed lists).
+ * `getPuzzleBank({ search })` is a text search on title/fen/theme and never matches an id, so a
+ * missed Academy puzzle could not be reloaded for review.
+ */
+export async function getPuzzleBankEntryById(id: string): Promise<DbHomeworkPuzzle | null> {
+  const clean = (id || '').trim();
+  if (!clean) return null;
+
+  try {
+    const admin = createSupabaseAdmin();
+    const { data, error } = await admin
+      .from('homework_puzzles')
+      .select('*')
+      .eq('id', clean)
+      .eq('is_active', true)
+      .maybeSingle();
+    if (!error && data) return data as DbHomeworkPuzzle;
+  } catch {
+    // fall through to the local lists
+  }
+
+  const local = [...loadCustomPuzzlesFromDisk(), ...inMemoryPuzzles, ...DEFAULT_SEED_PUZZLES];
+  return local.find((p) => p.id === clean && p.is_active !== false) || null;
+}

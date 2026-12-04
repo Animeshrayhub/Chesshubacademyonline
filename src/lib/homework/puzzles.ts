@@ -1,6 +1,7 @@
 import { createSupabaseAdmin } from '../supabase/admin';
 import { assertAdmin, assertCoach, assertStudent, assertAdminOrCoach } from '../permissions';
 import { getCurrentUser } from '../supabase/auth';
+import { readStudentStats, updateStudentStats } from '../students/statsStore';
 import {
   BaseError, DatabaseError, NotFoundError,
   ForbiddenError, InternalServerError, ValidationError,
@@ -406,10 +407,25 @@ export async function submitPuzzleMove(
 
     const solutionList: string[] = Array.isArray(puzzle.solution) ? puzzle.solution : [];
     const totalPlayerSteps = Math.max(1, Math.ceil(solutionList.length / 2));
-    const currentStep = Math.floor(moveIndex / 2) + 1;
+
+    // The browser says which step it is on, but only the SERVER knows how far the student really got.
+    // Without this a student could send the last step of a combination straight away, or claim
+    // "partial credit" for steps never played. A page that restarted from the beginning may go
+    // BACK (it gains nothing by that); nobody may jump AHEAD of the server's step.
+    const progressKey = `${assignmentId}:${puzzleId}`;
+    const stored = await readStudentStats(admin, profile.id);
+    const serverStep =
+      stored?.stats.homeworkProgress && stored.stats.homeworkProgress.key === progressKey ? stored.stats.homeworkProgress.step : 0;
+    const requested = Number.isFinite(moveIndex) && moveIndex >= 0 ? Math.floor(moveIndex) : 0;
+    const stepIndexNow = Math.min(requested - (requested % 2), serverStep);
+    const setProgress = (step: number | null) =>
+      updateStudentStats(admin, profile.id, (st) => {
+        st.homeworkProgress = step === null ? null : { key: progressKey, step };
+      });
+    const currentStep = Math.floor(stepIndexNow / 2) + 1;
 
     // Strict Author Line Check: validate move against exact recorded move at moveIndex
-    const expectedMove = (solutionList[moveIndex] || solutionList[0] || '').toLowerCase();
+    const expectedMove = (solutionList[stepIndexNow] || solutionList[0] || '').toLowerCase();
     const normalizedMove = uciMove.toLowerCase();
     const isCorrect =
       normalizedMove === expectedMove ||
@@ -420,12 +436,14 @@ export async function submitPuzzleMove(
 
     if (isCorrect) {
       // Check if there is a next player move required in multi-move sequence
-      const hasOpponentReply = moveIndex + 1 < solutionList.length;
-      const hasNextPlayerMove = moveIndex + 2 < solutionList.length;
+      const hasOpponentReply = stepIndexNow + 1 < solutionList.length;
+      const hasNextPlayerMove = stepIndexNow + 2 < solutionList.length;
 
       if (hasOpponentReply && hasNextPlayerMove) {
-        // Multi-move intermediate success: opponent replies immediately
-        const opponentReply = solutionList[moveIndex + 1];
+        // Multi-move intermediate success: remember it, then the opponent replies immediately
+        const saved = await setProgress(stepIndexNow + 2);
+        if (!saved.ok) return { success: false, error: new DatabaseError('Could not save your progress', saved.message) };
+        const opponentReply = solutionList[stepIndexNow + 1];
         return {
           success: true,
           data: {
@@ -462,6 +480,7 @@ export async function submitPuzzleMove(
         solved_at:          new Date().toISOString(),
         correct_on_attempt: newAttemptsUsed,
       }).eq('id', attempt.id);
+      await setProgress(null);
 
       return {
         success: true,
@@ -496,6 +515,7 @@ export async function submitPuzzleMove(
         last_move:     uciMove,
         score:         isFailed ? partialScore : attempt.score,
       }).eq('id', attempt.id);
+      if (isFailed) await setProgress(null);
 
       if (isFailed) {
         return {

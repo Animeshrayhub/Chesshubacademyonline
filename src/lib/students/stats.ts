@@ -19,6 +19,61 @@ export interface StudentStats {
   dailyMasterCount?: number;
   dailyChallengeSolvedDate?: string;
   dailyChallengeSolvedPuzzleId?: string;
+  /** Best streak of consecutive daily-goal days. */
+  puzzleBestStreak?: number;
+  /** The last day (academy calendar) the daily goal was reached. */
+  puzzleGoalLastDate?: string;
+  /** How many first attempts have been rated (decides how fast the rating moves). */
+  puzzleRatedCount?: number;
+  /** Mistakes-review list, newest first, with each puzzle's two-day proof. `reviewMistakes` mirrors its ids. */
+  reviewQueue?: Array<{ id: string; failedOn: string; solvedDays: string[] }>;
+  /** The puzzle the student is solving right now. The SERVER keeps the solution and counts mistakes. */
+  activeAttempt?: ActiveAttemptState | null;
+  /** The last finished attempt's outcome, so a retried request gets the same answer (no double reward). */
+  lastAttemptResult?: { attemptId: string; finishedAt: number; view: any; reveal: any } | null;
+  /** How far the student really got in the homework combination they have open (server-tracked). */
+  homeworkProgress?: { key: string; step: number } | null;
+  /** Playground XP awarded today (capped per day). */
+  playgroundXpDate?: string;
+  playgroundXpToday?: number;
+  /** Bumped on every write; lets a writer detect that someone else saved first (compare-and-swap). */
+  rev?: number;
+}
+
+/** Server-side state of the puzzle a student is solving. Never sent to the browser as-is. */
+export interface ActiveAttemptState {
+  id: string;
+  puzzleId: string;
+  source: 'ACADEMY' | 'LICHESS';
+  /** Where the puzzle came from, so a mistake can be reloaded later. */
+  mode: 'daily' | 'unlimited' | 'theme' | 'rating' | 'mistakes';
+  puzzleRating: number;
+  themes: string[];
+  fen: string;
+  /** The whole line as UCI, student move first. Only the server holds it. */
+  solution: string[];
+  /** Next ply the student has to play (even index). */
+  step: number;
+  wrongMoves: number;
+  hintsUsed: number;
+  startedAt: number;
+  hint1?: string;
+  explanation?: string;
+  title?: string;
+  /** Day of the daily challenge, when this attempt is the daily puzzle. */
+  dailyFor?: string;
+  category?: string;
+  /** The opponent's setup move (highlighted on the board when the puzzle starts). */
+  setupMove?: { from: string; to: string; san?: string };
+  /** Hint levels revealed so far (each one counts as an issue for the reward tier). */
+  hintLevel?: number;
+  /** Set once the puzzle is over; the rewards are applied in the next step (retry-safe). */
+  finished?: 'solved' | 'failed';
+  forfeit?: boolean;
+  /** The student's history with this puzzle, fixed once so a retry decides the same way. */
+  cls?: { firstAttempt: boolean; everSolved: boolean };
+  /** The result row for this attempt has been written (do not add it twice on a retry). */
+  rowSaved?: boolean;
 }
 
 export function parseStudentStats(notes: string | null): StudentStats {
@@ -70,6 +125,25 @@ export function parseStudentStats(notes: string | null): StudentStats {
       dailyMasterCount: typeof parsed.dailyMasterCount === 'number' ? parsed.dailyMasterCount : 0,
       dailyChallengeSolvedDate: typeof parsed.dailyChallengeSolvedDate === 'string' ? parsed.dailyChallengeSolvedDate : undefined,
       dailyChallengeSolvedPuzzleId: typeof parsed.dailyChallengeSolvedPuzzleId === 'string' ? parsed.dailyChallengeSolvedPuzzleId : undefined,
+      puzzleBestStreak: typeof parsed.puzzleBestStreak === 'number' ? parsed.puzzleBestStreak : undefined,
+      puzzleGoalLastDate: typeof parsed.puzzleGoalLastDate === 'string' ? parsed.puzzleGoalLastDate : undefined,
+      puzzleRatedCount: typeof parsed.puzzleRatedCount === 'number' ? parsed.puzzleRatedCount : undefined,
+      reviewQueue: Array.isArray(parsed.reviewQueue) ? parsed.reviewQueue : undefined,
+      activeAttempt:
+        parsed.activeAttempt && typeof parsed.activeAttempt === 'object' && typeof parsed.activeAttempt.id === 'string'
+          ? parsed.activeAttempt
+          : null,
+      lastAttemptResult:
+        parsed.lastAttemptResult && typeof parsed.lastAttemptResult === 'object' && typeof parsed.lastAttemptResult.attemptId === 'string'
+          ? parsed.lastAttemptResult
+          : null,
+      homeworkProgress:
+        parsed.homeworkProgress && typeof parsed.homeworkProgress.key === 'string' && typeof parsed.homeworkProgress.step === 'number'
+          ? parsed.homeworkProgress
+          : null,
+      playgroundXpDate: typeof parsed.playgroundXpDate === 'string' ? parsed.playgroundXpDate : undefined,
+      playgroundXpToday: typeof parsed.playgroundXpToday === 'number' ? parsed.playgroundXpToday : undefined,
+      rev: typeof parsed.rev === 'number' ? parsed.rev : 0,
     };
   } catch {
     return defaultStats;
@@ -78,7 +152,10 @@ export function parseStudentStats(notes: string | null): StudentStats {
 
 export function serializeStudentStats(notes: string | null, stats: StudentStats): string {
   const baseNotes = notes ? notes.split('=== CHESSHUB_STATS ===')[0].trim() : '';
-  const jsonStr = JSON.stringify(stats);
+  // Every serialisation is a new revision. `rev` is written FIRST so a writer can compare-and-swap
+  // on the text `"rev":N,` (see statsStore) — any writer that goes through here is therefore seen.
+  const { rev, ...rest } = stats;
+  const jsonStr = JSON.stringify({ rev: (rev || 0) + 1, ...rest });
   return baseNotes ? `${baseNotes}\n\n=== CHESSHUB_STATS ===\n${jsonStr}` : `=== CHESSHUB_STATS ===\n${jsonStr}`;
 }
 

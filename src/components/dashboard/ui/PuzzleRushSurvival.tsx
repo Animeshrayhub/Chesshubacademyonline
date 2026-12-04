@@ -7,7 +7,7 @@ export default function PuzzleRushSurvival() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [lives, setLives] = useState(3);
   const [score, setScore] = useState(0);
-  const [highScore, setHighScore] = useState(12);
+  const [highScore, setHighScore] = useState(0); // never an invented best score
   const [gameOver, setGameOver] = useState(false);
 
   const handleStartGame = () => {

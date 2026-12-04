@@ -6,12 +6,15 @@ import { estimateSolveTime } from '@/lib/puzzles/types';
 import { getCurrentUser } from '@/lib/supabase/auth';
 import { createSupabaseAdmin } from '@/lib/supabase/admin';
 import { calculateAndProtectStreak } from '@/lib/puzzles/properties';
+import { readStudentStats } from '@/lib/students/statsStore';
+import { publicPuzzleStats } from '@/lib/puzzles/outcome';
+import { dayKey, DAILY_GOAL } from '@/lib/puzzles/rules';
 
 export default async function DailyPuzzleCard() {
   let puzzle = null;
   let errorMsg = '';
   let streak = 0;
-  let weeklyCount = 0;
+  let todaySolved = 0;
 
   try {
     puzzle = await fetchLichessDailyPuzzle();
@@ -32,19 +35,15 @@ export default async function DailyPuzzleCard() {
         .maybeSingle();
 
       if (profile) {
-        const streakData = await calculateAndProtectStreak(profile.id);
-        streak = streakData.streak;
-
-        const { data: results } = await admin
-          .from('puzzle_results')
-          .select('solved_at')
-          .eq('student_id', profile.id)
-          .eq('solved', true);
-
-        if (results) {
-          const oneWeekAgo = new Date();
-          oneWeekAgo.setDate(oneWeekAgo.getDate() - 7);
-          weeklyCount = results.filter((r: any) => new Date(r.solved_at) >= oneWeekAgo).length;
+        // Records today's login (its own bonus and milestones are shown elsewhere) …
+        await calculateAndProtectStreak(profile.id);
+        // … but the streak and goal shown on a PUZZLE card are the puzzle ones, the same numbers the
+        // practice hub and the coach see: days in a row the daily goal was reached.
+        const read = await readStudentStats(admin, profile.id);
+        if (read) {
+          const view = publicPuzzleStats(read.stats, dayKey());
+          streak = view.currentStreak;
+          todaySolved = view.todaySolved;
         }
       }
     }
@@ -92,7 +91,7 @@ export default async function DailyPuzzleCard() {
           </div>
           {streak > 0 ? (
             <span className="text-[10px] bg-orange-50 text-orange-600 font-bold px-2 py-0.5 rounded-full uppercase tracking-wider border border-orange-100 flex items-center gap-1 animate-pulse">
-              🔥 {streak} Day Streak
+              🔥 {streak} Day Goal Streak
             </span>
           ) : (
             <span className="text-[10px] bg-green-50 text-green-700 font-bold px-2 py-0.5 rounded-full uppercase tracking-wide border border-green-100">
@@ -138,15 +137,15 @@ export default async function DailyPuzzleCard() {
         {/* Weekly Goal Progress */}
         <div className="mt-4 pt-3.5 border-t border-border/60">
           <div className="flex justify-between items-center text-[10px] text-text-secondary font-semibold mb-1.5">
-            <span>Weekly Goal Progress</span>
-            <span className={`font-bold text-[10px] ${weeklyCount >= 5 ? 'text-green-700 bg-green-50 px-1.5 py-0.5 rounded-md border border-green-100 flex items-center gap-0.5' : 'text-text-primary'}`}>
-              {weeklyCount >= 5 && '🏆 '}{weeklyCount} / 5 solved
+            <span>Today&apos;s Goal</span>
+            <span className={`font-bold text-[10px] ${todaySolved >= DAILY_GOAL ? 'text-green-700 bg-green-50 px-1.5 py-0.5 rounded-md border border-green-100 flex items-center gap-0.5' : 'text-text-primary'}`}>
+              {todaySolved >= DAILY_GOAL && '🏆 '}{Math.min(todaySolved, DAILY_GOAL)} / {DAILY_GOAL} solved today
             </span>
           </div>
           <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden border border-slate-200/50 p-[1px]">
             <div 
               className="bg-gradient-to-r from-accent to-amber-500 h-full rounded-full transition-all duration-500"
-              style={{ width: `${Math.min(100, (weeklyCount / 5) * 100)}%` }}
+              style={{ width: `${Math.min(100, (todaySolved / DAILY_GOAL) * 100)}%` }}
             />
           </div>
         </div>

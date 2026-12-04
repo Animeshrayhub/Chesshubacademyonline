@@ -15,6 +15,12 @@ export async function recordStudentActivityAction(input: Omit<CreateStudentActiv
       return { success: false, error: 'Unauthorized' };
     }
 
+    // Puzzle results are recorded by the server when it applies them (POST /api/puzzles/attempt).
+    // A browser must not be able to claim one.
+    if (input.activityType === 'PUZZLE' || input.activityType === 'DAILY_PUZZLE') {
+      return { success: false, error: 'Puzzle activity is recorded by the server.' };
+    }
+
     const res = await recordStudentActivity({
       ...input,
       studentId: user.id,

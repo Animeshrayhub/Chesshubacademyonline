@@ -8,6 +8,8 @@ import { getCurrentUser } from '@/lib/supabase/auth';
 import { createSupabaseAdmin } from '@/lib/supabase/admin';
 import { getStudentPuzzleStats, getStudentPuzzleHistory } from '@/lib/puzzles/results';
 import { parseStudentStats } from '@/lib/students/stats';
+import { publicPuzzleStats } from '@/lib/puzzles/outcome';
+import { dayKey } from '@/lib/puzzles/rules';
 import { getCoachStudentActivitySummary } from '@/lib/activity';
 import type { StatCardData } from '@/types/dashboard';
 
@@ -68,6 +70,9 @@ export default async function CoachStudentDetailsPage({ params }: StudentDetails
 
   const auditLogs = historyRes.success && historyRes.data ? historyRes.data : [];
   const studentStats = parseStudentStats(profile.notes);
+  // The same numbers the student sees (one source): day-aware count, a streak that really resets,
+  // and no rating shown until one has been earned.
+  const puzzleView = publicPuzzleStats(studentStats, dayKey());
 
   const stats = statsRes.success && statsRes.data ? statsRes.data : {
     totalAttempts: 0,
@@ -88,18 +93,18 @@ export default async function CoachStudentDetailsPage({ params }: StudentDetails
   const STATS_CARDS: StatCardData[] = [
     {
       label: 'Tactics Elo Rating',
-      value: String(studentStats.tacticalRating || 1200),
+      value: puzzleView.ratingEarned ? String(puzzleView.tacticalRating) : '—',
       iconKey: 'trophy',
       trend: 'neutral',
-      trendValue: `${studentStats.puzzleStreak || 0} streak 🔥`,
+      trendValue: `${puzzleView.currentStreak} day goal streak 🔥`,
       colorScheme: 'gold',
     },
     {
       label: 'Solved Today',
-      value: `${studentStats.todayPuzzlesSolved ?? stats.solvedToday} / 5`,
+      value: `${puzzleView.todaySolved} / ${puzzleView.dailyGoal}`,
       iconKey: 'puzzle',
       trend: 'neutral',
-      trendValue: studentStats.dailyGoalAchieved ? '👑 Daily Master' : 'Daily Quota',
+      trendValue: puzzleView.dailyGoalAchieved ? '👑 Daily Master' : 'Daily Quota',
       colorScheme: 'green',
     },
     {
