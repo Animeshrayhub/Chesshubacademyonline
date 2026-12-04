@@ -13,6 +13,8 @@ import ClassroomPositionLoaderModal from './ClassroomPositionLoaderModal';
 import ClassroomEnginePanel from '@/components/dashboard/ui/ClassroomEnginePanel';
 import { type BoardOrientation, type CanonicalPuzzleState, type CanonicalCurriculumState, type StudentBoardColorPermission } from '@/lib/classroom-v2/types';
 import { DEFAULT_INITIAL_FEN } from '@/lib/classroom-v2/constants';
+import { safeGetItem } from '@/lib/safeStorage';
+import ClassroomErrorBoundary from './ClassroomErrorBoundary';
 import { chessSounds } from '@/lib/classroom-v2/chessSounds';
 import { generateLessonPgn, downloadPgnFile } from '@/lib/classroom-v2/pgnExporter';
 import { getPuzzleBankAction } from '@/actions/puzzles';
@@ -177,7 +179,7 @@ export default function ClassroomShell({
   // ── Board Theme ───────────────────────────────────────────────────────────
   const [boardTheme, setBoardTheme] = useState<BoardThemeKey>(() => {
     if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem(STORAGE_THEME_KEY);
+      const saved = safeGetItem(STORAGE_THEME_KEY);
       if (saved && saved in BOARD_THEMES) return saved as BoardThemeKey;
     }
     return 'classic';
@@ -210,7 +212,7 @@ export default function ClassroomShell({
 
   const [boardScale, setBoardScale] = useState<number>(() => {
     if (typeof window !== 'undefined') {
-      const saved = Number(localStorage.getItem('classroom_board_scale'));
+      const saved = Number(safeGetItem('classroom_board_scale'));
       if (saved >= 0.7 && saved <= 1.3) return saved;
     }
     return 1.0;
@@ -227,7 +229,7 @@ export default function ClassroomShell({
   // ── Right Panel Width Drag Resize ─────────────────────────────────────────
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     if (typeof window !== 'undefined') {
-      const saved = Number(localStorage.getItem('classroom_sidebar_width'));
+      const saved = Number(safeGetItem('classroom_sidebar_width'));
       if (saved >= 280 && saved <= 600) return saved;
     }
     return 380;
@@ -263,7 +265,7 @@ export default function ClassroomShell({
   // ── Zoom Panel Drag Resize ───────────────────────────────────────────────
   const [zoomPanelHeight, setZoomPanelHeight] = useState(() => {
     if (typeof window !== 'undefined') {
-      const saved = Number(localStorage.getItem(STORAGE_ZOOM_H_KEY));
+      const saved = Number(safeGetItem(STORAGE_ZOOM_H_KEY));
       if (saved >= 120 && saved <= 400) return saved;
     }
     return DEFAULT_ZOOM_HEIGHT;
@@ -306,7 +308,7 @@ export default function ClassroomShell({
 
   const [layoutPreset, setLayoutPreset] = useState<ClassroomLayoutPreset>(() => {
     if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem(STORAGE_LAYOUT_KEY) as ClassroomLayoutPreset | null;
+      const saved = safeGetItem(STORAGE_LAYOUT_KEY) as ClassroomLayoutPreset | null;
       if (saved === 'board-focus' || saved === 'discussion' || saved === 'theater') return saved;
     }
     return 'board-focus';
@@ -1629,18 +1631,21 @@ export default function ClassroomShell({
           )}
 
           <div className="flex-1 w-full min-h-0 overflow-hidden relative">
-            <ClassroomZoom
-              classId={classId}
-              zoomMeetingId={zoomMeetingId}
-              zoomPasscode={zoomPasscode}
-              userName={userName}
-              role={role}
-              isCoach={isCoach}
-              onMuteAllRef={zoomMuteAllRef}
-              videoProvider={videoProvider}
-              meetingUrl={meetingUrl}
-              coachName={coachName}
-            />
+            {/* A video problem must never take the board and chat down with it. */}
+            <ClassroomErrorBoundary label="Video panel" fallbackLinkUrl={meetingUrl || undefined} fallbackLinkText="Open meeting link">
+              <ClassroomZoom
+                classId={classId}
+                zoomMeetingId={zoomMeetingId}
+                zoomPasscode={zoomPasscode}
+                userName={userName}
+                role={role}
+                isCoach={isCoach}
+                onMuteAllRef={zoomMuteAllRef}
+                videoProvider={videoProvider}
+                meetingUrl={meetingUrl}
+                coachName={coachName}
+              />
+            </ClassroomErrorBoundary>
           </div>
 
           {/* Drag Handle between Zoom and Tab Panel (Desktop only, non-theater) */}
