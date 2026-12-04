@@ -241,6 +241,146 @@ if (!LAYOUT_ONLY) {
 await closeAll();
 
 // ────────────────────────────────────────────────────────────────────────────────────────────
+console.log('\n== 6b. A study that starts from its own position (custom FEN, e.g. Lucena) ==');
+await reset();
+if (!LAYOUT_ONLY) {
+  const SID = '10000000-0000-4000-8000-000000000001';
+  const STANDARD = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+  const LUCENA = '1K1k4/1P6/8/8/8/8/r7/2R5 w - - 0 1';
+  const PGN = `[Event "Lucena"]\n[SetUp "1"]\n[FEN "${LUCENA}"]\n\n1. Rc2 Ke7 2. Rc3 Kf7 3. Rc6 Ra3 *`;
+  const coach = await open('coach');
+  const student = await open('student1');
+  const loadStudy = async () => {
+    const r = await rpc('coach', 'mutateClassroomLoadGameAction', [SID, PGN, 'Lucena']);
+    await waitUntil(coach, () => window.__classroom.moves.length === 6, null, 4000);
+    await waitUntil(student, () => window.__classroom.moves.length === 6, null, 4000);
+    return r;
+  };
+
+  const r = await loadStudy();
+  const [c1, s1] = [await cls(coach), await cls(student)];
+  check('6b.1 a custom-position PGN loads ALL its moves for both people (it used to load 0)',
+    r.success && c1.moves.length === 6 && s1.moves.length === 6, `coach=${c1.moves.length} student=${s1.moves.length} ${JSON.stringify(r)}`);
+  check('6b.2 both boards know the study starts from its own position', c1.initialFen === LUCENA && s1.initialFen === LUCENA, `${c1.initialFen} | ${s1.initialFen}`);
+
+  // Undo every move with the coach's real Undo button
+  const undoBtn = coach.page.locator('button:has-text("Undo")');
+  check('6b.3 the coach has exactly one Undo button', (await undoBtn.count()) === 1, String(await undoBtn.count()));
+  for (let n = 5; n >= 0; n--) {
+    await undoBtn.first().click();
+    await waitUntil(coach, (k) => window.__classroom.moves.length === k, n, 4000);
+  }
+  await waitUntil(student, () => window.__classroom.moves.length === 0, null, 4000);
+  const [c2, s2, d2] = [await cls(coach), await cls(student), await state()];
+  check('6b.4 undoing the last move returns BOTH boards to the study start (it used to jump to the standard position)',
+    c2.fen === LUCENA && s2.fen === LUCENA && d2.board.fen === LUCENA, `coach=${c2.fen} student=${s2.fen} db=${d2.board.fen}`);
+
+  // Reset keeps the study and goes back to its start
+  await loadStudy();
+  await coach.page.locator('button[title^="Back to the start"]').first().click();
+  await waitUntil(coach, () => window.__classroom.moves.length === 0, null, 4000);
+  await waitUntil(student, () => window.__classroom.moves.length === 0, null, 4000);
+  const [c3, s3, d3] = [await cls(coach), await cls(student), await state()];
+  check('6b.5 Reset returns both boards to the study start (not the standard position)',
+    c3.fen === LUCENA && s3.fen === LUCENA && d3.board.fen === LUCENA && d3.board.moves.length === 0, `coach=${c3.fen} student=${s3.fen} db=${d3.board.fen}`);
+  check('6b.6 ...and the study stays loaded', c3.study === true && s3.study === true && c3.initialFen === LUCENA);
+  const newBoard = coach.page.locator('button:has-text("New board")');
+  check('6b.7 the coach has a "New board" button while a study is loaded; the student does not',
+    (await newBoard.count()) === 1 && (await student.page.locator('button:has-text("New board")').count()) === 0);
+
+  // New board leaves the study
+  await newBoard.first().click();
+  await waitUntil(student, () => window.__classroom.fen === 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1', null, 4000);
+  await waitUntil(coach, () => window.__classroom.study === false, null, 4000);
+  const [c4, s4, d4] = [await cls(coach), await cls(student), await state()];
+  check('6b.8 "New board" returns everyone to the standard position and leaves the study',
+    c4.fen === STANDARD && s4.fen === STANDARD && d4.board.fen === STANDARD && c4.study === false && s4.study === false && c4.initialFen === STANDARD,
+    `coach=${c4.fen} study=${c4.study} student=${s4.fen}`);
+  check('6b.9 the "New board" button goes away once the study is left', (await newBoard.count()) === 0);
+
+  // Plain play is unchanged: move, undo, back to the standard start
+  await move(coach, 'e2', 'e4');
+  await waitUntil(student, () => window.__classroom.moves.join() === 'e4', null, 3000);
+  await undoBtn.first().click();
+  await waitUntil(student, () => window.__classroom.moves.length === 0, null, 4000);
+  check('6b.10 with no study loaded, Undo still returns to the standard position', (await cls(student)).fen === STANDARD && (await cls(coach)).fen === STANDARD);
+}
+await closeAll();
+
+// ────────────────────────────────────────────────────────────────────────────────────────────
+console.log('\n== 6c. End Class: Late / Left early / Excused / Absent all save, and any failure is shown ==');
+const setAttendanceMode = (mode) => fetch(`${B}/ctl/attendance?mode=${mode}`, { method: 'POST' });
+async function openEndClassModal(coach) {
+  await coach.page.locator('button[title="End Classroom Session"]').click();
+  await coach.page.waitForSelector('input[placeholder^="Personal feedback for Ravi"]', { timeout: 8000 });
+}
+const endRow = (coach, name) => coach.page.locator(`input[placeholder^="Personal feedback for ${name}"]`).locator('..');
+const waitForAttendance = async (n) => {
+  let st = await state();
+  for (let i = 0; i < 40 && (st.attendance?.length ?? 0) < n; i++) { await sleep(150); st = await state(); }
+  return st;
+};
+if (!LAYOUT_ONLY) {
+  // production's table as the migrations define it: only PRESENT / ABSENT are accepted
+  await reset();
+  await setAttendanceMode('narrow');
+  const coach = await open('coach');
+  const student = await open('student1');
+  await openEndClassModal(coach);
+  const pills = (await endRow(coach, 'Ravi').getByRole('button').allInnerTexts()).join('|');
+  check('6c.1 the End Class modal offers all five statuses for each student', pills === 'PRESENT|ABSENT|LATE|LEFT|EXCUSED', pills);
+  const lit = async (name) => (await endRow(coach, name).locator('button.text-white').allInnerTexts()).join(',');
+  const [ravi0, mira0] = [await lit('Ravi'), await lit('Mira')];
+  // (every student starts highlighted as Present, whether or not they joined — existing behaviour, see the report)
+  check('6c.2 each student starts with exactly one status highlighted',
+    ravi0 === 'PRESENT' && mira0 === 'PRESENT', `Ravi highlighted: ${ravi0} | Mira highlighted: ${mira0}`);
+
+  await endRow(coach, 'Ravi').getByRole('button', { name: 'LATE', exact: true }).click();
+  await coach.page.fill('input[placeholder^="Personal feedback for Ravi"]', 'arrived 10 min in');
+  await endRow(coach, 'Mira').getByRole('button', { name: 'LEFT', exact: true }).click();
+  await coach.page.fill('input[placeholder^="Personal feedback for Mira"]', 'had to leave');
+  await coach.page.getByRole('button', { name: /Save Review & Conclude Class/ }).click();
+  const st = await waitForAttendance(2);
+  const byStudent = Object.fromEntries((st.attendance || []).map((a) => [a.student, a]));
+  check('6c.3 both rows were saved even though the table only accepts Present/Absent', (st.attendance || []).length === 2, JSON.stringify(st.attendance));
+  check('6c.4 Ravi is stored as LATE with his note, Mira as LEFT_EARLY with hers',
+    byStudent['sp-1']?.status === 'LATE' && byStudent['sp-1']?.feedback === 'arrived 10 min in' &&
+    byStudent['sp-2']?.status === 'LEFT_EARLY' && byStudent['sp-2']?.feedback === 'had to leave', JSON.stringify(st.attendance));
+  check('6c.5 the class is completed', st.classStatus === 'COMPLETED', String(st.classStatus));
+  const badge = await student.page.locator('span', { hasText: /^\s*[✓✗]\s*Late\s*$/ }).first().waitFor({ timeout: 4000 }).then(() => true).catch(() => false);
+  check('6c.6 the student sees "Late" on their class-concluded screen (not an invented "PRESENT")', badge);
+  await closeAll();
+
+  // the same thing on a database that accepts all five (after the migration)
+  await reset();
+  await setAttendanceMode('wide');
+  const c2 = await open('coach');
+  await openEndClassModal(c2);
+  await endRow(c2, 'Ravi').getByRole('button', { name: 'EXCUSED', exact: true }).click();
+  await endRow(c2, 'Mira').getByRole('button', { name: 'LATE', exact: true }).click();
+  await c2.page.getByRole('button', { name: /Save Review & Conclude Class/ }).click();
+  const st2 = await waitForAttendance(2);
+  const by2 = Object.fromEntries((st2.attendance || []).map((a) => [a.student, a.status]));
+  check('6c.7 after the migration the same statuses are stored natively', by2['sp-1'] === 'EXCUSED' && by2['sp-2'] === 'LATE', JSON.stringify(by2));
+  await closeAll();
+
+  // a student whose row cannot be saved is NAMED to the coach, on a screen they are still looking at
+  await reset();
+  await setAttendanceMode('fail-sp2');
+  const c3 = await open('coach');
+  await openEndClassModal(c3);
+  await c3.page.getByRole('button', { name: /Save Review & Conclude Class/ }).click();
+  const alertBox = c3.page.getByRole('alert').filter({ hasText: 'NOT saved' }).first();
+  const shown = await alertBox.waitFor({ timeout: 6000 }).then(() => true).catch(() => false);
+  const alertText = shown ? await alertBox.innerText() : '';
+  check('6c.8 when one student\'s attendance cannot be saved, the coach is told which student', shown && alertText.includes('Mira Shah'), alertText);
+  const st3 = await state();
+  check('6c.9 ...the other student\'s attendance WAS saved (as highlighted: Present), and nothing was silently dropped',
+    (st3.attendance || []).length === 1 && st3.attendance[0].student === 'sp-1' && st3.attendance[0].status === 'PRESENT', JSON.stringify(st3.attendance));
+  await closeAll();
+}
+
+// ────────────────────────────────────────────────────────────────────────────────────────────
 console.log('\n== 7. Layout: video + board + chat at desktop / laptop / tablet / phone ==');
 const VIEWPORTS = [
   ['desktop 1440x900', 1440, 900],

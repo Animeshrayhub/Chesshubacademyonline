@@ -13,6 +13,8 @@ function Probe() {
   if (hist[hist.length - 1] !== c.snapshot.board.moves.length) hist.push(c.snapshot.board.moves.length);
   (window as any).__classroom = {
     fen: c.snapshot.board.fen,
+    initialFen: c.snapshot.board.initialFen,
+    study: !!(c.snapshot.game || c.snapshot.curriculum || c.snapshot.puzzle),
     moves: c.snapshot.board.moves.map((m: any) => m.san),
     idx: c.snapshot.board.currentMoveIndex,
     pgn: c.snapshot.board.pgn,

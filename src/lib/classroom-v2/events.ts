@@ -35,6 +35,10 @@ export type ClassroomRealtimePayload =
   | (ClassroomRealtimeBaseEvent & {
       type: 'BOARD_STATE_UPDATED';
       fen: string;
+      /** The loaded study's starting position, when this update changes it (e.g. Reset / New board). */
+      initialFen?: string;
+      /** True when the coach left the loaded puzzle / game / curriculum study (clients drop it). */
+      studyExited?: boolean;
       currentMoveIndex: number;
       moves: MoveData[];
       mode: string;
@@ -122,7 +126,7 @@ export type ClassroomRealtimePayload =
       endedAt: string;
       reviewNotes?: string;
       actualDurationMinutes?: number;
-      attendanceRecords?: Array<{ studentProfileId: string; status: 'PRESENT' | 'ABSENT' | 'LATE' | 'LEFT_EARLY'; feedback?: string }>;
+      attendanceRecords?: Array<{ studentProfileId: string; status: 'PRESENT' | 'ABSENT' | 'LATE' | 'LEFT_EARLY' | 'EXCUSED'; feedback?: string }>;
     })
   | (ClassroomRealtimeBaseEvent & {
       /** Coach broadcasts a question/prompt to all students */

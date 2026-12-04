@@ -33,6 +33,7 @@ import {
 } from '@/lib/classroom-v2/types';
 import { classroomReducer } from '@/lib/classroom-v2/reducer';
 import { DEFAULT_INITIAL_FEN } from '@/lib/classroom-v2/constants';
+import { describeAttendanceFailures } from '@/lib/classes/attendance';
 import { validateChessMove, parsePgnToMoves } from '@/lib/classroom-v2/validation';
 import { evaluateIncomingMove } from '@/lib/classroom-v2/realtimeLogic';
 import { isChatVisibleTo, mergeChatMessages, newChatMessageId } from '@/lib/classroom-v2/chat';
@@ -89,6 +90,8 @@ export interface ClassroomContextValue {
   isCoachReconnecting: boolean;
   reactions: Array<{ id: string; emoji: string; userName: string }>;
   errorMessage: string | null;
+  /** Set after End Class when some students' attendance could NOT be saved (names + reasons). */
+  endClassWarning: string | null;
   clearError: () => void;
   /** Last puzzle attempt result (student-local, not broadcast to others) */
   puzzleAttemptResult: PuzzleAttemptResult | null;
@@ -96,7 +99,8 @@ export interface ClassroomContextValue {
   // Actions
   onMakeMove: (from: string, to: string, promotion?: string) => Promise<boolean>;
   onUndoMove: () => Promise<boolean>;
-  onResetBoard: () => Promise<boolean>;
+  /** No options: back to the loaded study's start. `exitStudy`: leave the study for a standard board. */
+  onResetBoard: (options?: { exitStudy?: boolean }) => Promise<boolean>;
   onToggleBoardLock: (isLocked: boolean) => Promise<boolean>;
   onToggleFreeMove: (allow: boolean) => Promise<boolean>;
   onToggleStudentPermission: (studentId: string, enable: boolean | StudentBoardColorPermission) => Promise<boolean>;
@@ -181,6 +185,7 @@ export function ClassroomStateProvider({
   const [raisedHandUserIds, setRaisedHandUserIds] = useState<Set<string>>(new Set());
   const [connectionState, setConnectionState] = useState<'connecting' | 'connected' | 'reconnecting' | 'disconnected'>('connecting');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [endClassWarning, setEndClassWarning] = useState<string | null>(null);
   const [puzzleAttemptResult, setPuzzleAttemptResult] = useState<PuzzleAttemptResult | null>(null);
   const clearPuzzleAttemptResult = useCallback(() => setPuzzleAttemptResult(null), []);
   const [studentShowcaseMode, setStudentShowcaseMode] = useState(false);
@@ -1055,8 +1060,10 @@ export function ClassroomStateProvider({
     return true;
   }, [sessionId]);
 
-  const onResetBoard = useCallback(async (): Promise<boolean> => {
-    const res = await mutateClassroomResetAction(sessionId, snapshotRef.current.version);
+  const onResetBoard = useCallback(async (options?: { exitStudy?: boolean }): Promise<boolean> => {
+    const res = await mutateClassroomResetAction(sessionId, snapshotRef.current.version, {
+      exitStudy: options?.exitStudy === true,
+    });
     if (!res.success) {
       setErrorMessage(res.error || 'Failed to reset board.');
       return false;
@@ -1811,10 +1818,20 @@ export function ClassroomStateProvider({
         setErrorMessage(res.error || 'Failed to end class.');
         return false;
       }
+      // The class has ended, but if any student's attendance did not save the coach must be told WHO,
+      // on a screen they are still looking at — navigating away now would hide it.
+      const notSaved = describeAttendanceFailures(res.attendance, (id) => {
+        const p = participants.find((x) => x.studentProfileId === id || x.userId === id);
+        return p ? `${p.firstName} ${p.lastName}`.trim() : undefined;
+      });
+      if (notSaved) {
+        setEndClassWarning(`${notSaved} Mark it under Attendance — nothing else was lost.`);
+        return false;
+      }
       router.push('/dashboard/coach/classes');
       return true;
     },
-    [classId, sessionId, router]
+    [classId, sessionId, router, participants]
   );
 
   const value = useMemo<ClassroomContextValue>(
@@ -1836,6 +1853,7 @@ export function ClassroomStateProvider({
       isCoachReconnecting,
       reactions,
       errorMessage,
+      endClassWarning,
       clearError,
       puzzleAttemptResult,
       clearPuzzleAttemptResult,
@@ -1892,6 +1910,7 @@ export function ClassroomStateProvider({
       isCoachReconnecting,
       reactions,
       errorMessage,
+      endClassWarning,
       clearError,
       puzzleAttemptResult,
       clearPuzzleAttemptResult,

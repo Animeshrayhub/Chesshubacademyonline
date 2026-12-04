@@ -5,6 +5,7 @@ import Modal from '@/components/ui/Modal';
 import Input from '@/components/ui/Input';
 import { completeClassSessionAction } from '@/actions/classes';
 import { playChessSound } from '@/utils/chessAudio';
+import { attendanceLabel, describeAttendanceFailures, type AttendanceStatus } from '@/lib/classes/attendance';
 
 interface CoachClassCompletionModalProps {
   isOpen: boolean;
@@ -84,15 +85,15 @@ export default function CoachClassCompletionModal({
   };
 
   // Attendance state map: studentId -> 'PRESENT' | 'LATE' | 'ABSENT' | 'EXCUSED'
-  const [attendanceMap, setAttendanceMap] = useState<Record<string, 'PRESENT' | 'LATE' | 'ABSENT' | 'EXCUSED'>>(() => {
-    const initial: Record<string, 'PRESENT' | 'LATE' | 'ABSENT' | 'EXCUSED'> = {};
+  const [attendanceMap, setAttendanceMap] = useState<Record<string, AttendanceStatus>>(() => {
+    const initial: Record<string, AttendanceStatus> = {};
     students.forEach((s) => {
       initial[s.id] = 'PRESENT';
     });
     return initial;
   });
 
-  const handleStatusChange = (studentId: string, status: 'PRESENT' | 'LATE' | 'ABSENT' | 'EXCUSED') => {
+  const handleStatusChange = (studentId: string, status: AttendanceStatus) => {
     setAttendanceMap((prev) => ({
       ...prev,
       [studentId]: status,
@@ -140,7 +141,13 @@ export default function CoachClassCompletionModal({
         attendance: attendanceArray,
       });
 
-      if (res && res.success) {
+      const notSaved = describeAttendanceFailures(res && res.success ? (res.data as any)?.attendance : null, (id) =>
+        students.find((x) => x.id === id)?.name
+      );
+      if (res && res.success && notSaved) {
+        // The class IS completed, but some attendance did not save — say so and keep the form open.
+        setErrorMsg(`Class completed. ${notSaved} Fix it and press submit again.`);
+      } else if (res && res.success) {
         playChessSound('victory');
         setDispatchSuccess(true);
 
@@ -200,7 +207,7 @@ export default function CoachClassCompletionModal({
                     <p className="text-[10px] text-text-secondary">{st.email}</p>
                   </div>
                   <div className="flex items-center gap-1">
-                    {(['PRESENT', 'LATE', 'ABSENT', 'EXCUSED'] as const).map((stt) => (
+                    {(['PRESENT', 'LATE', 'LEFT_EARLY', 'ABSENT', 'EXCUSED'] as const).map((stt) => (
                       <button
                         key={stt}
                         type="button"
@@ -209,7 +216,7 @@ export default function CoachClassCompletionModal({
                           attendanceMap[st.id] === stt
                             ? stt === 'PRESENT'
                               ? 'bg-green-600 text-white border-green-700'
-                              : stt === 'LATE'
+                              : stt === 'LATE' || stt === 'LEFT_EARLY'
                               ? 'bg-amber-500 text-white border-amber-600'
                               : stt === 'ABSENT'
                               ? 'bg-red-600 text-white border-red-700'
@@ -217,7 +224,7 @@ export default function CoachClassCompletionModal({
                             : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
                         }`}
                       >
-                        {stt === 'PRESENT' ? 'Present' : stt === 'LATE' ? 'Late' : stt === 'ABSENT' ? 'Absent' : 'Excused'}
+                        {attendanceLabel(stt)}
                       </button>
                     ))}
                   </div>

@@ -448,6 +448,7 @@ export async function removeCoachAssignment(
 // ─── Student Dashboard Operations ──────────────────────────────────────────────
 
 import { assertStudent } from '../permissions';
+import { isAttended, decodeStoredAttendance } from '../classes/attendance';
 
 /**
  * Fetches dashboard KPIs for the currently authenticated student.
@@ -987,7 +988,9 @@ export async function getStudentClasses(filters?: {
         computedStatus = 'SCHEDULED';
       }
 
-      const wasPresent = att?.status === 'PRESENT' || !!enr?.first_joined_at || computedStatus === 'COMPLETED';
+      // Late / left-early students were present too; a row stored as "[LATE] …" is read back as Late.
+      const storedAtt = att ? decodeStoredAttendance(att.status, att.feedback) : null;
+      const wasPresent = isAttended(storedAtt?.status) || !!enr?.first_joined_at || computedStatus === 'COMPLETED';
       const rec = recordingMap.get(c.id);
       const recordingUrl = rec?.recording_url || c.recording_url || null;
 
@@ -999,8 +1002,8 @@ export async function getStudentClasses(filters?: {
         coachName: coachUser ? `${coachUser.first_name} ${coachUser.last_name}` : 'FIDE Instructor',
         firstJoinedAt: enr?.first_joined_at || null,
         wasPresent,
-        attendanceStatus: att?.status || (computedStatus === 'COMPLETED' ? 'PRESENT' : null),
-        coachFeedback: att?.feedback || null,
+        attendanceStatus: storedAtt?.status || (computedStatus === 'COMPLETED' ? 'PRESENT' : null),
+        coachFeedback: storedAtt?.feedback || null,
         reportNotes: report?.notes || null,
         reportSubmittedAt: report?.submitted_at || null,
         recording_url: recordingUrl,

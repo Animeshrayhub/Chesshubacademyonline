@@ -26,6 +26,7 @@ const actions: Record<string, (...a: any[]) => Promise<any>> = (await import('@/
 const { getCanonicalClassroomSnapshot } = await import('@/lib/classroom-v2/server');
 const { isUserClassMember } = await import('@/lib/classes/membership'); // what the classroom PAGE checks on entry
 const { DEFAULT_INITIAL_FEN } = await import('@/lib/classroom-v2/constants');
+const { decodeStoredAttendance } = await import('@/lib/classes/attendance');
 
 const DIST = path.join(__dirname, 'dist');
 let latencyMs = 0; // artificial delay added to every server action (see /ctl/latency)
@@ -170,10 +171,28 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         board: db.tables['live_session_board_state']?.[0],
         chat: db.tables['classroom_chat'],
+        // what the class_attendance table holds, and what the app reads it back as
+        attendance: (db.tables['class_attendance'] ?? []).map((r: any) => ({ student: r.student_id, stored: r.status, ...decodeStoredAttendance(r.status, r.feedback) })),
+        classStatus: db.tables['classes']?.[0]?.status,
         subscribers: Object.fromEntries([...topics].map(([t, s]) => [t, s.size])),
       });
     }
     if (req.method === 'POST' && url.pathname === '/ctl/reset') { seed(); latencyMs = 0; return json(res, 200, { ok: true }); }
+    // the class_attendance status rule: narrow = production as the migrations define it
+    if (req.method === 'POST' && url.pathname === '/ctl/attendance') {
+      const mode = url.searchParams.get('mode') || 'wide';
+      if (mode === 'narrow') {
+        db.checks['class_attendance'] = (row: any) =>
+          ['PRESENT', 'ABSENT'].includes(row.status)
+            ? null
+            : { code: '23514', message: 'new row for relation "class_attendance" violates check constraint "class_attendance_status_check"' };
+      } else if (mode === 'fail-sp2') {
+        db.checks['class_attendance'] = (row: any) => (row.student_id === 'sp-2' ? { code: '23503', message: 'foreign key violation' } : null);
+      } else {
+        delete db.checks['class_attendance'];
+      }
+      return json(res, 200, { mode });
+    }
     if (req.method === 'POST' && url.pathname === '/ctl/latency') { latencyMs = Number(url.searchParams.get('ms') || 0); return json(res, 200, { latencyMs }); }
     // simulate a dropped realtime socket for one user (their main channel and their private-chat channel)
     if (req.method === 'POST' && url.pathname === '/ctl/drop') {

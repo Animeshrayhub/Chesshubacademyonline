@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { createSupabaseClient } from '@/lib/supabase/client';
 import { playClassLiveChime } from '@/utils/kidAudio';
+import { isAttended, attendanceLabel } from '@/lib/classes/attendance';
 
 export interface ClassData {
   id: string;
@@ -734,9 +735,16 @@ export default function StudentClassesList({ classes: initialClasses }: StudentC
               </div>
               <div>
                 <span className="text-slate-400 font-bold block text-[10px] uppercase tracking-wider">Attendance Status</span>
-                <span className="text-emerald-700 font-bold flex items-center gap-1">
-                  <span>✓</span> {selectedReviewClass.attendanceStatus || 'Present / Attended'}
-                </span>
+                {(() => {
+                  // Show what the coach recorded: Late / Left early still attended; Absent / Excused did not.
+                  const recorded = selectedReviewClass.attendanceStatus;
+                  const attended = !recorded || isAttended(recorded);
+                  return (
+                    <span className={`${attended ? 'text-emerald-700' : 'text-rose-600'} font-bold flex items-center gap-1`}>
+                      <span>{attended ? '✓' : '✗'}</span> {recorded ? attendanceLabel(recorded) : 'Present / Attended'}
+                    </span>
+                  );
+                })()}
               </div>
             </div>
 

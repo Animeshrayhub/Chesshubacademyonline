@@ -12,6 +12,7 @@ import {
   type Result,
 } from '../errors';
 import { normalizeToIsoDate, generateRecurringDates } from './scheduleUtils';
+import { saveClassAttendance, describeAttendanceError, type AttendanceSaveSummary } from './attendance';
 
 export { normalizeToIsoDate, generateRecurringDates };
 
@@ -1193,7 +1194,7 @@ export interface CompleteClassSessionInput {
   actualDurationMinutes?: number;
   attendance: Array<{
     studentId: string;
-    status: 'PRESENT' | 'LATE' | 'ABSENT' | 'EXCUSED';
+    status: 'PRESENT' | 'LATE' | 'ABSENT' | 'LEFT_EARLY' | 'EXCUSED';
     notes?: string;
   }>;
 }
@@ -1272,8 +1273,22 @@ export async function completeClassSession(
       return { success: false, error: new DatabaseError('Failed to complete class session', classErr) };
     }
 
-    // Save or update class_reports record with notes
-    if (input.sessionNotes) {
+    // Save the class report, then the attendance that hangs on it. (This used to write columns the table
+    // does not have — class_id / notes / marked_at — so attendance entered here was never saved, and the
+    // error was only logged.) Every result is checked and failures are returned to the coach.
+    let attendanceSummary: AttendanceSaveSummary | undefined;
+    const attendanceInput = (input.attendance ?? []).map((a) => ({
+      studentProfileId: a.studentId,
+      status: a.status,
+      feedback: a.notes,
+    }));
+    const failAll = (reason: string): AttendanceSaveSummary => ({
+      saved: 0,
+      savedViaFallback: 0,
+      failed: attendanceInput.map((a) => ({ studentProfileId: a.studentProfileId || '', status: String(a.status), reason })),
+    });
+
+    if (input.sessionNotes || attendanceInput.length > 0) {
       try {
         const { data: clsData } = await admin
           .from('classes')
@@ -1281,37 +1296,45 @@ export async function completeClassSession(
           .eq('id', input.classId)
           .maybeSingle();
 
-        await admin.from('class_reports').upsert(
-          {
-            class_id: input.classId,
-            coach_id: clsData?.coach_id || null,
-            notes: input.sessionNotes,
-            submitted_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'class_id' }
-        );
+        const nowIso = new Date().toISOString();
+        const { data: existingReport, error: findReportErr } = await admin
+          .from('class_reports')
+          .select('id')
+          .eq('class_id', input.classId)
+          .maybeSingle();
+
+        let reportId: string | null = existingReport?.id ?? null;
+        let reportErr: any = findReportErr || null;
+
+        if (reportId && input.sessionNotes) {
+          const { error: updErr } = await admin
+            .from('class_reports')
+            .update({ notes: input.sessionNotes, submitted_at: nowIso, updated_at: nowIso })
+            .eq('id', reportId);
+          if (updErr) console.warn('[completeClassSession] class_reports notes were not updated:', updErr.message);
+        } else if (!reportId && !reportErr) {
+          const { data: created, error: insErr } = await admin
+            .from('class_reports')
+            .insert({
+              class_id: input.classId,
+              coach_id: clsData?.coach_id || null,
+              notes: input.sessionNotes || 'Class completed.',
+              submitted_at: nowIso,
+            })
+            .select('id')
+            .single();
+          reportId = created?.id ?? null;
+          reportErr = insErr || null;
+        }
+
+        if (attendanceInput.length > 0) {
+          attendanceSummary = reportId
+            ? await saveClassAttendance(admin, { classId: input.classId, classReportId: reportId, records: attendanceInput })
+            : failAll(`the class report could not be saved (${describeAttendanceError(reportErr)})`);
+        }
       } catch (e) {
-        console.warn('[completeClassSession] class_reports upsert note:', e);
-      }
-    }
-
-    // 2. Insert attendance records into class_attendance if any
-    if (input.attendance && input.attendance.length > 0) {
-      const attendanceRows = input.attendance.map((a) => ({
-        class_id: input.classId,
-        student_id: a.studentId,
-        status: a.status,
-        notes: a.notes || null,
-        marked_at: new Date().toISOString(),
-      }));
-
-      const { error: attErr } = await admin
-        .from('class_attendance')
-        .upsert(attendanceRows, { onConflict: 'class_id,student_id' });
-
-      if (attErr) {
-        console.warn('[completeClassSession] Attendance upsert warning:', attErr.message);
+        console.warn('[completeClassSession] class report / attendance warning:', e);
+        if (attendanceInput.length > 0 && !attendanceSummary) attendanceSummary = failAll('an unexpected error stopped the save');
       }
     }
 
@@ -1364,7 +1387,7 @@ export async function completeClassSession(
       console.warn('[completeClassSession] Notifications insert warning:', notifErr);
     }
 
-    return { success: true, data: updatedClass };
+    return { success: true, data: { ...(updatedClass ?? {}), attendance: attendanceSummary } };
   } catch (err: any) {
     return { success: false, error: new InternalServerError(err.message || 'Failed to complete session') };
   }

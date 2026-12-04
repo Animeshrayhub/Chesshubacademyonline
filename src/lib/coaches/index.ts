@@ -215,6 +215,7 @@ export async function updateCoachProfile(
 
 import { createSupabaseServer } from '../supabase/server';
 import { assertCoach } from '../permissions';
+import { saveClassAttendance, isAttended, decodeStoredAttendance, type AttendanceSaveSummary } from '../classes/attendance';
 
 export interface CoachSelfProfile {
   id: string;
@@ -949,12 +950,13 @@ export async function getCoachAttendanceLogs(): Promise<Result<any[]>> {
       const studentUserId = studentProfileToUserId.get(a.student_id);
       const studentUser = studentUserId ? userMap.get(studentUserId) : null;
 
+      const stored = decodeStoredAttendance(a.status, a.feedback);
       return {
         id: a.id,
         date: schedule || new Date().toISOString(),
         studentName: studentUser ? `${studentUser.first_name} ${studentUser.last_name}` : 'Unknown Student',
-        status: a.status,
-        feedback: a.feedback,
+        status: stored.status,
+        feedback: stored.feedback,
       };
     });
 
@@ -975,12 +977,12 @@ export async function markClassAttendance(
   classId: string,
   studentAttendance: Array<{
     studentProfileId: string;
-    status: 'PRESENT' | 'ABSENT' | 'CANCELLED' | 'RESCHEDULED';
+    status: 'PRESENT' | 'ABSENT' | 'LATE' | 'LEFT_EARLY' | 'EXCUSED' | 'CANCELLED' | 'RESCHEDULED';
     feedback?: string;
     confirmDeduction?: boolean;
   }>,
   notes: string
-): Promise<Result<{ success: boolean; deductionsApplied: number }>> {
+): Promise<Result<{ success: boolean; deductionsApplied: number; attendance?: AttendanceSaveSummary }>> {
   try {
     const user = await assertCoach();
     const admin = createSupabaseAdmin();
@@ -1043,39 +1045,24 @@ export async function markClassAttendance(
         .eq('id', report.id);
     }
 
+    // Save every student's attendance. Each database result is checked; a status the database refuses
+    // (LATE / LEFT_EARLY / EXCUSED on an older table) is kept as a tagged PRESENT/ABSENT row; whatever
+    // still cannot be saved is returned to the coach instead of being swallowed.
+    const attendance = await saveClassAttendance(admin, {
+      classId,
+      classReportId: report.id,
+      records: studentAttendance,
+    });
+    const notSaved = new Set(attendance.failed.map((f) => f.studentProfileId));
+
     let deductionsApplied = 0;
-
-    // Upsert attendance records & conditionally deduct session
     for (const s of studentAttendance) {
-      // Check if attendance already logged
-      const { data: existing } = await admin
-        .from('class_attendance')
-        .select('id')
-        .eq('class_report_id', report.id)
-        .eq('student_id', s.studentProfileId)
-        .maybeSingle();
+      // Never charge a session for a row that did not save.
+      if (notSaved.has(s.studentProfileId)) continue;
 
-      if (existing) {
-        await admin
-          .from('class_attendance')
-          .update({
-            status: s.status,
-            feedback: s.feedback || null,
-          })
-          .eq('id', existing.id);
-      } else {
-        await admin
-          .from('class_attendance')
-          .insert({
-            class_report_id: report.id,
-            student_id: s.studentProfileId,
-            status: s.status,
-            feedback: s.feedback || null,
-          });
-      }
-
-      // Mandatory Requirement: Only deduct if student is PRESENT AND coach explicitly confirms deduction
-      if (s.status === 'PRESENT' && s.confirmDeduction) {
+      // Mandatory Requirement: only deduct if the student ATTENDED (present, late or left early)
+      // AND the coach explicitly confirms the deduction.
+      if (isAttended(s.status) && s.confirmDeduction) {
         const deductRes = await deductStudentSessionForAttendance({
           classId,
           studentId: s.studentProfileId,
@@ -1088,7 +1075,7 @@ export async function markClassAttendance(
       }
     }
 
-    return { success: true, data: { success: true, deductionsApplied } };
+    return { success: true, data: { success: true, deductionsApplied, attendance } };
   } catch (error) {
     if (error instanceof BaseError) return { success: false, error };
     return {

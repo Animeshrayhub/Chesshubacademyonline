@@ -25,7 +25,7 @@ import {
   type StudentBoardColorPermission,
 } from './types';
 import { type ClassroomRealtimePayload } from './events';
-import { validateChessMove, parsePgnToMoves, validateFen, buildPgnFromMoves } from './validation';
+import { validateChessMove, parsePgnToMoves, validateFen, buildPgnFromMoves, resolveStudyStartFen } from './validation';
 import {
   canUserMoveBoard,
   isCoachOrAdmin,
@@ -38,6 +38,7 @@ import { DEFAULT_INITIAL_FEN } from './constants';
 import { resolveClassCoachUserId } from './access';
 import { isUserClassMember } from '../classes/membership';
 import { CHAT_MAX_LENGTH, encodeChatText, isValidChatMessageId } from './chat';
+import { saveClassAttendance, describeAttendanceError, type AttendanceSaveSummary } from '../classes/attendance';
 
 function getSideToMoveFromFen(fen: string): 'w' | 'b' {
   const parts = (fen || '').trim().split(/\s+/);
@@ -290,7 +291,7 @@ export async function getCanonicalClassroomSnapshot(
 
   const board: CanonicalBoardState = {
     fen: rawFen,
-    initialFen: activePuzzle ? activePuzzle.fen : (activeGame ? activeGame.initialFen : DEFAULT_INITIAL_FEN),
+    initialFen: resolveStudyStartFen(overlay),
     moves: rawMoves,
     pgn: buildPgnFromMoves(rawMoves),
     currentMoveIndex,
@@ -626,11 +627,13 @@ export async function mutateClassroomUndo(
     return { success: false, error: 'No moves to undo.' };
   }
 
+  const overlay = getOverlayState(sessionId, currentMoves.length);
+
   const updatedMoves = currentMoves.slice(0, -1);
   const nextMoveIndex = updatedMoves.length - 1;
-  const newFen = nextMoveIndex >= 0 ? updatedMoves[nextMoveIndex].fenAfter : DEFAULT_INITIAL_FEN;
+  // Undoing the first move returns to the loaded study's starting position (not always the standard one).
+  const newFen = nextMoveIndex >= 0 ? updatedMoves[nextMoveIndex].fenAfter : resolveStudyStartFen(overlay);
 
-  const overlay = getOverlayState(sessionId, currentMoves.length);
   const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
 
   const { error } = await admin
@@ -673,31 +676,49 @@ export async function mutateClassroomUndo(
 }
 
 /**
- * Resets the board to standard starting position (Coach only).
+ * Resets the board (Coach only).
+ *
+ * Returns to the START of whatever is loaded — the puzzle's, curriculum position's or game's own
+ * starting position — and keeps that study loaded (a puzzle restarts; a game keeps its start
+ * position so a later Undo/Reset still returns to it). With nothing loaded the start is the
+ * standard position.
+ *
+ * `exitStudy` leaves the loaded study altogether and returns to the standard position
+ * (the "Exit Puzzle" and "New board" buttons). That is what Reset used to do for every study.
  */
 export async function mutateClassroomReset(
   sessionId: string,
   userId: string,
   userRole: UserRole,
-  expectedVersion?: number
+  expectedVersion?: number,
+  options?: { exitStudy?: boolean }
 ): Promise<{ success: boolean; error?: string }> {
   if (!isCoachOrAdmin(userRole)) {
     return { success: false, error: 'Only coach or admin can reset the board.' };
   }
 
+  const exitStudy = options?.exitStudy === true;
   const admin = createSupabaseAdmin();
   const overlay = getOverlayState(sessionId, 0);
+  const startFen = exitStudy ? DEFAULT_INITIAL_FEN : resolveStudyStartFen(overlay);
   const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
-  overlay.puzzle = null;
-  overlay.game = null;
-  overlay.curriculum = null;
+
+  if (exitStudy) {
+    overlay.puzzle = null;
+    overlay.game = null;
+    overlay.curriculum = null;
+  } else {
+    // Keep the loaded study, clear only its progress.
+    if (overlay.puzzle) overlay.puzzle = { ...overlay.puzzle, moveIndex: 0, status: 'unsolved' };
+    if (overlay.game) overlay.game = { ...overlay.game, moves: [], currentMoveIndex: -1 };
+  }
   overlay.arrows = [];
   overlay.highlights = [];
 
   const { error } = await admin
     .from('live_session_board_state')
     .update({
-      fen: DEFAULT_INITIAL_FEN,
+      fen: startFen,
       moves: [],
       current_move_index: -1,
       updated_by: userId,
@@ -713,21 +734,37 @@ export async function mutateClassroomReset(
     actorId: userId,
     actorRole: userRole,
     action: 'BOARD_RESET',
+    metadata: { exitStudy, startFen },
   });
 
-  await broadcastToLiveSession(sessionId, {
-    sessionId,
-    eventId: `reset_${Date.now()}`,
-    type: 'BOARD_STATE_UPDATED',
-    fen: DEFAULT_INITIAL_FEN,
-    currentMoveIndex: -1,
-    moves: [],
-    mode: 'NORMAL_GAME',
-    arrows: [],
-    highlights: [],
-    version: nextVersion,
-    timestamp: new Date().toISOString(),
-  });
+  if (overlay.puzzle) {
+    // A restarted puzzle is re-sent (solution withheld) so every client resets its puzzle progress too.
+    await broadcastToLiveSession(sessionId, {
+      sessionId,
+      eventId: `reset_${Date.now()}`,
+      type: 'PUZZLE_UPDATED',
+      puzzle: { ...overlay.puzzle, solution: [] },
+      fen: startFen,
+      version: nextVersion,
+      timestamp: new Date().toISOString(),
+    });
+  } else {
+    await broadcastToLiveSession(sessionId, {
+      sessionId,
+      eventId: `reset_${Date.now()}`,
+      type: 'BOARD_STATE_UPDATED',
+      fen: startFen,
+      initialFen: startFen,
+      ...(exitStudy ? { studyExited: true } : {}),
+      currentMoveIndex: -1,
+      moves: [],
+      mode: overlay.curriculum ? 'CURRICULUM' : 'NORMAL_GAME',
+      arrows: [],
+      highlights: [],
+      version: nextVersion,
+      timestamp: new Date().toISOString(),
+    });
+  }
 
   return { success: true };
 }
@@ -1103,6 +1140,8 @@ export async function mutateClassroomLoadGame(
     const parsed = parsePgnToMoves(pgnText, userId);
     moves = parsed.moves;
     finalFen = parsed.finalFen;
+    // A PGN may start from its own [FEN] position (e.g. a Lucena study), not the standard one.
+    initialFen = parsed.initialFen;
   }
 
   const admin = createSupabaseAdmin();
@@ -1236,12 +1275,14 @@ export async function mutateClassroomNavigateMove(
   const boardRow = await ensureBoardStateRow(admin, sessionId);
   const moves: MoveData[] = Array.isArray(boardRow?.moves) ? boardRow.moves : [];
 
-  let fenToSet = DEFAULT_INITIAL_FEN;
+  const overlay = getOverlayState(sessionId, moves.length);
+
+  // "Before the first move" is the loaded study's starting position, not always the standard one.
+  let fenToSet = resolveStudyStartFen(overlay);
   if (targetMoveIndex >= 0 && targetMoveIndex < moves.length) {
     fenToSet = moves[targetMoveIndex].fenAfter;
   }
 
-  const overlay = getOverlayState(sessionId, moves.length);
   const nextVersion = bumpOverlayVersion(overlay, expectedVersion);
 
   const { error } = await admin
@@ -1720,12 +1761,12 @@ export async function endClassroomSession(
   sessionId: string,
   userId: string,
   userRole: UserRole,
-  attendanceRecords?: Array<{ studentProfileId: string; status: 'PRESENT' | 'ABSENT' | 'LATE' | 'LEFT_EARLY'; feedback?: string }>,
+  attendanceRecords?: Array<{ studentProfileId: string; status: 'PRESENT' | 'ABSENT' | 'LATE' | 'LEFT_EARLY' | 'EXCUSED'; feedback?: string }>,
   reviewNotes?: string,
   actualDurationMinutesParam?: number,
   recordingUrl?: string,
   homeworkChapterId?: string
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; error?: string; attendance?: AttendanceSaveSummary }> {
   if (!isCoachOrAdmin(userRole)) {
     return { success: false, error: 'Only coach or admin can end the class.' };
   }
@@ -1827,6 +1868,18 @@ export async function endClassroomSession(
     ? reviewNotes.trim()
     : `Class concluded normally. Actual conducted duration: ${actualDurationMinutes} mins.`;
 
+  // What happened to each student's attendance — returned to the coach, never swallowed.
+  let attendanceSummary: AttendanceSaveSummary | undefined;
+  const failAllAttendance = (reason: string): AttendanceSaveSummary => ({
+    saved: 0,
+    savedViaFallback: 0,
+    failed: (attendanceRecords || []).map((r) => ({
+      studentProfileId: r.studentProfileId || '',
+      status: String(r.status ?? ''),
+      reason,
+    })),
+  });
+
   try {
     // Resolve coach profile id for class report linkage
     let coachProfileId = cls?.coach_id;
@@ -1840,14 +1893,17 @@ export async function endClassroomSession(
     }
 
     // Upsert class report
-    let { data: report } = await admin
+    const { data: foundReport, error: findReportErr } = await admin
       .from('class_reports')
       .select('id')
       .eq('class_id', classId)
       .maybeSingle();
 
-    if (!report) {
-      const { data: insertedReport } = await admin
+    let report: { id: string } | null = foundReport;
+    let reportError: any = findReportErr || null;
+
+    if (!report && !reportError) {
+      const { data: insertedReport, error: insertReportErr } = await admin
         .from('class_reports')
         .insert({
           class_id: classId,
@@ -1858,8 +1914,9 @@ export async function endClassroomSession(
         .select('id')
         .single();
       report = insertedReport;
-    } else {
-      await admin
+      reportError = insertReportErr || null;
+    } else if (report) {
+      const { error: updateReportErr } = await admin
         .from('class_reports')
         .update({
           notes: notesToSave,
@@ -1867,41 +1924,27 @@ export async function endClassroomSession(
           submitted_at: endedAt,
         })
         .eq('id', report.id);
+      if (updateReportErr) console.warn('[End Class] Report notes were not updated:', updateReportErr.message);
     }
 
-    // Upsert individual student attendance records
-    if (report && attendanceRecords && attendanceRecords.length > 0) {
-      for (const rec of attendanceRecords) {
-        if (!rec.studentProfileId) continue;
-        const { data: existingAtt } = await admin
-          .from('class_attendance')
-          .select('id')
-          .eq('class_report_id', report.id)
-          .eq('student_id', rec.studentProfileId)
-          .maybeSingle();
-
-        if (existingAtt) {
-          await admin
-            .from('class_attendance')
-            .update({
-              status: rec.status,
-              feedback: rec.feedback || null,
-            })
-            .eq('id', existingAtt.id);
-        } else {
-          await admin
-            .from('class_attendance')
-            .insert({
-              class_report_id: report.id,
-              student_id: rec.studentProfileId,
-              status: rec.status,
-              feedback: rec.feedback || null,
-            });
-        }
+    if (attendanceRecords && attendanceRecords.length > 0) {
+      if (report?.id) {
+        // Every database result is checked; a status the database refuses is kept as a tagged
+        // PRESENT/ABSENT row; whatever still cannot be saved is reported back below.
+        attendanceSummary = await saveClassAttendance(admin, {
+          classId,
+          classReportId: report.id,
+          records: attendanceRecords,
+        });
+      } else {
+        attendanceSummary = failAllAttendance(`the class report could not be created (${describeAttendanceError(reportError)})`);
       }
     }
   } catch (attErr) {
     console.warn('[End Class] Attendance logging warning:', attErr);
+    if (attendanceRecords && attendanceRecords.length > 0 && !attendanceSummary) {
+      attendanceSummary = failAllAttendance('an unexpected error stopped the save');
+    }
   }
 
   // 6. Save cloud recording URL if provided
@@ -1999,5 +2042,6 @@ export async function endClassroomSession(
     console.warn('[Broadcast Waiting Room Notice]', err);
   }
 
-  return { success: true };
+  // The class has ended either way; `attendance.failed` tells the coach exactly whose attendance did NOT save.
+  return { success: true, attendance: attendanceSummary };
 }

@@ -14,6 +14,7 @@ import ClassroomPositionLoaderModal from './ClassroomPositionLoaderModal';
 import ClassroomEnginePanel from '@/components/dashboard/ui/ClassroomEnginePanel';
 import { type BoardOrientation, type CanonicalPuzzleState, type CanonicalCurriculumState, type StudentBoardColorPermission } from '@/lib/classroom-v2/types';
 import { DEFAULT_INITIAL_FEN } from '@/lib/classroom-v2/constants';
+import { isAttended, attendanceLabel } from '@/lib/classes/attendance';
 import { chessSounds } from '@/lib/classroom-v2/chessSounds';
 import { generateLessonPgn, downloadPgnFile } from '@/lib/classroom-v2/pgnExporter';
 import { getPuzzleBankAction } from '@/actions/puzzles';
@@ -72,6 +73,7 @@ export default function ClassroomShell({
     isCoachReconnecting,
     reactions,
     errorMessage,
+    endClassWarning,
     clearError,
     onMakeMove,
     onUndoMove,
@@ -366,7 +368,7 @@ export default function ClassroomShell({
   const [showPuzzleModal, setShowPuzzleModal] = useState(false);
   const [showCurriculumModal, setShowCurriculumModal] = useState(false);
   const [attendanceRecords, setAttendanceRecords] = useState<
-    Record<string, { status: 'PRESENT' | 'ABSENT' | 'LATE' | 'LEFT_EARLY'; notes: string }>
+    Record<string, { status: 'PRESENT' | 'ABSENT' | 'LATE' | 'LEFT_EARLY' | 'EXCUSED'; notes: string }>
   >({});
   const [learnedTopics, setLearnedTopics] = useState('');
   const [studentFeedbackMap, setStudentFeedbackMap] = useState<Record<string, string>>({});
@@ -758,14 +760,40 @@ export default function ClassroomShell({
               </p>
             </div>
 
+
+            {isCoach && endClassWarning && (
+              <div role="alert" className="bg-rose-500/10 border border-rose-500/40 rounded-2xl p-3.5 space-y-2">
+                <p className="text-xs font-black text-rose-300">⚠️ The class ended, but some attendance was not saved</p>
+                <p className="text-[11px] text-rose-200 leading-relaxed">{endClassWarning}</p>
+                <a
+                  href="/dashboard/coach/attendance"
+                  className="inline-block text-[11px] font-black text-white bg-rose-600 hover:bg-rose-500 rounded-lg px-3 py-1.5"
+                >
+                  Open Attendance →
+                </a>
+              </div>
+            )}
+
             {/* Student Personal Attendance & Feedback Badge */}
             {!isCoach && (
               <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-4 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-slate-400">Your Attendance:</span>
-                  <span className="px-2.5 py-0.5 rounded-full text-xs font-black bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
-                    <span>✓</span> {myAttendanceRecord?.status || 'PRESENT'}
-                  </span>
+                  {myAttendanceRecord?.status ? (
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full text-xs font-black border flex items-center gap-1 ${
+                        isAttended(myAttendanceRecord.status)
+                          ? myAttendanceRecord.status === 'PRESENT'
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                            : 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                          : 'bg-rose-500/20 text-rose-300 border-rose-500/30'
+                      }`}
+                    >
+                      <span>{isAttended(myAttendanceRecord.status) ? '✓' : '✗'}</span> {attendanceLabel(myAttendanceRecord.status)}
+                    </span>
+                  ) : (
+                    <span className="text-xs font-bold text-slate-500">—</span>
+                  )}
                 </div>
                 {myAttendanceRecord?.feedback && (
                   <div className="pt-2 border-t border-slate-850">
@@ -1059,7 +1087,7 @@ export default function ClassroomShell({
                 </button>
                 <button
                   type="button"
-                  onClick={onResetBoard}
+                  onClick={() => onResetBoard({ exitStudy: true })}
                   className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-bold"
                 >
                   Exit Puzzle
@@ -1252,11 +1280,23 @@ export default function ClassroomShell({
                 </button>
                 <button
                   type="button"
-                  onClick={onResetBoard}
+                  onClick={() => onResetBoard()}
                   className="px-3 py-1 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors flex items-center gap-1"
+                  title="Back to the start of the loaded study (or the standard position)"
                 >
                   <span>🔄</span> Reset
                 </button>
+                {/* Reset now keeps a loaded game / curriculum study; this is the way back to a standard board. */}
+                {(snapshot.game || snapshot.curriculum) && snapshot.board.mode !== 'PUZZLE' && (
+                  <button
+                    type="button"
+                    onClick={() => onResetBoard({ exitStudy: true })}
+                    className="px-3 py-1 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors flex items-center gap-1"
+                    title="Leave the loaded study and start a standard board"
+                  >
+                    <span>♟</span> New board
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setShowPositionLoader(true)}
@@ -2057,7 +2097,7 @@ export default function ClassroomShell({
 
                           {/* Status Pills */}
                           <div className="flex items-center gap-1 text-[10px] font-bold">
-                            {(['PRESENT', 'ABSENT', 'LATE', 'LEFT_EARLY'] as const).map((st) => (
+                            {(['PRESENT', 'ABSENT', 'LATE', 'LEFT_EARLY', 'EXCUSED'] as const).map((st) => (
                               <button
                                 key={st}
                                 type="button"
@@ -2073,6 +2113,8 @@ export default function ClassroomShell({
                                       ? 'bg-emerald-600 text-white font-bold'
                                       : st === 'ABSENT'
                                       ? 'bg-rose-600 text-white font-bold'
+                                      : st === 'EXCUSED'
+                                      ? 'bg-slate-600 text-white font-bold'
                                       : 'bg-amber-600 text-white font-bold'
                                     : 'bg-slate-800 text-slate-400 hover:text-white'
                                 }`}
@@ -2148,6 +2190,13 @@ export default function ClassroomShell({
                 Students can re-watch the video recording anytime from their Student Recordings dashboard.
               </p>
             </div>
+
+            {endClassWarning && (
+              <div role="alert" className="bg-rose-500/10 border border-rose-500/40 rounded-xl p-3 text-[11px] text-rose-200 leading-relaxed">
+                <span className="font-black text-rose-300">⚠️ The class ended, but attendance was not fully saved. </span>
+                {endClassWarning}
+              </div>
+            )}
 
             <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800">
               <button

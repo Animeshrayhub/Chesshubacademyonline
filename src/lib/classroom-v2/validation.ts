@@ -149,17 +149,30 @@ export function validateFen(fen: string): boolean {
 }
 
 /**
- * Parses raw PGN text into canonical MoveData array starting from standard position.
+ * Parses raw PGN text into canonical MoveData array.
+ *
+ * Starts from the PGN's own `[FEN "..."]` position when it has one (studies such as Lucena do),
+ * otherwise from the standard position. `initialFen` is that starting position, so Undo, Reset and
+ * "go to the start" can return to it. (Replaying a custom-position PGN on a standard board used to
+ * throw on the first move, which made every such study load with 0 moves.)
  */
-export function parsePgnToMoves(pgnText: string, playedByUserId: string): { moves: MoveData[]; finalFen: string } {
+export function parsePgnToMoves(
+  pgnText: string,
+  playedByUserId: string
+): { moves: MoveData[]; finalFen: string; initialFen: string } {
   try {
     const chess = new Chess();
     chess.loadPgn(pgnText);
     const history = chess.history({ verbose: true });
     const finalFen = chess.fen();
 
-    // Replay on clean board to capture fenAfter for every single move
-    const replayChess = new Chess();
+    // chess.js has already validated the header while loading; normalise it the same way the
+    // later fenAfter values are normalised so positions compare equal.
+    const headerFen = chess.getHeaders().FEN;
+    const initialFen = headerFen ? new Chess(headerFen).fen() : DEFAULT_INITIAL_FEN;
+
+    // Replay from the starting position to capture fenAfter for every single move
+    const replayChess = new Chess(initialFen);
     const parsedMoves: MoveData[] = [];
 
     for (let i = 0; i < history.length; i++) {
@@ -182,10 +195,33 @@ export function parsePgnToMoves(pgnText: string, playedByUserId: string): { move
       }
     }
 
-    return { moves: parsedMoves, finalFen };
+    return { moves: parsedMoves, finalFen, initialFen };
   } catch (err) {
-    return { moves: [], finalFen: DEFAULT_INITIAL_FEN };
+    return { moves: [], finalFen: DEFAULT_INITIAL_FEN, initialFen: DEFAULT_INITIAL_FEN };
   }
+}
+
+/**
+ * The position a loaded study starts from: the puzzle's position, else the curriculum position,
+ * else the loaded game's starting position, else the standard start. Undo, Reset and "go to the
+ * start" must all return here — never blindly to the standard position.
+ * A stored FEN that is not valid is ignored rather than trusted.
+ */
+export function resolveStudyStartFen(
+  overlay:
+    | {
+        puzzle?: { fen?: string } | null;
+        curriculum?: { currentFen?: string } | null;
+        game?: { initialFen?: string } | null;
+      }
+    | null
+    | undefined
+): string {
+  const candidates = [overlay?.puzzle?.fen, overlay?.curriculum?.currentFen, overlay?.game?.initialFen];
+  for (const fen of candidates) {
+    if (typeof fen === 'string' && fen.trim() && validateFen(fen.trim())) return fen.trim();
+  }
+  return DEFAULT_INITIAL_FEN;
 }
 
 /**

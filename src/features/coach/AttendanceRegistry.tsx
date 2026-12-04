@@ -7,6 +7,13 @@ import Textarea from '@/components/ui/Textarea';
 import { getClassStudentsAction } from '@/actions/classes';
 import { markClassAttendanceAction } from '@/actions/coaches';
 import type { TableColumn } from '@/types/dashboard';
+import {
+  ATTENDANCE_STATUSES,
+  attendanceLabel,
+  isAttended,
+  describeAttendanceFailures,
+  type AttendanceStatus,
+} from '@/lib/classes/attendance';
 
 interface AttendanceRegistryProps {
   classes: Array<{
@@ -19,7 +26,7 @@ interface AttendanceRegistryProps {
     id: string;
     date: string;
     studentName: string;
-    status: 'PRESENT' | 'ABSENT';
+    status: string;
     feedback: string | null;
   }>;
 }
@@ -38,7 +45,7 @@ export default function AttendanceRegistry({ classes, initialLogs }: AttendanceR
   const [loadingStudents, setLoadingStudents] = useState(false);
   
   // Attendance form states
-  const [attendanceStates, setAttendanceStates] = useState<Record<string, { status: 'PRESENT' | 'ABSENT'; feedback: string; confirmDeduction?: boolean }>>({});
+  const [attendanceStates, setAttendanceStates] = useState<Record<string, { status: AttendanceStatus; feedback: string; confirmDeduction?: boolean }>>({});
   const [reportNotes, setReportNotes] = useState('');
   const [formError, setFormError] = useState('');
   const [formSuccess, setFormSuccess] = useState(false);
@@ -64,7 +71,7 @@ export default function AttendanceRegistry({ classes, initialLogs }: AttendanceR
     if (res.success && res.data) {
       setEnrolledStudents(res.data);
       // Initialize statuses
-      const initial: Record<string, { status: 'PRESENT' | 'ABSENT'; feedback: string; confirmDeduction: boolean }> = {};
+      const initial: Record<string, { status: AttendanceStatus; feedback: string; confirmDeduction: boolean }> = {};
       res.data.forEach((s: any) => {
         initial[s.studentProfileId] = { status: 'PRESENT', feedback: '', confirmDeduction: true };
       });
@@ -72,13 +79,13 @@ export default function AttendanceRegistry({ classes, initialLogs }: AttendanceR
     }
   };
 
-  const handleStatusChange = (profileId: string, status: 'PRESENT' | 'ABSENT') => {
+  const handleStatusChange = (profileId: string, status: AttendanceStatus) => {
     setAttendanceStates((prev) => ({
       ...prev,
       [profileId]: {
         ...prev[profileId],
         status,
-        confirmDeduction: status === 'PRESENT' ? (prev[profileId]?.confirmDeduction ?? true) : false,
+        confirmDeduction: isAttended(status) ? (prev[profileId]?.confirmDeduction ?? true) : false,
       },
     }));
   };
@@ -101,12 +108,19 @@ export default function AttendanceRegistry({ classes, initialLogs }: AttendanceR
       studentProfileId: profileId,
       status: val.status,
       feedback: val.feedback,
-      confirmDeduction: val.status === 'PRESENT' ? Boolean(val.confirmDeduction) : false,
+      confirmDeduction: isAttended(val.status) ? Boolean(val.confirmDeduction) : false,
     }));
 
     startTransition(async () => {
       const res = await markClassAttendanceAction(selectedClassId, payload, reportNotes);
-      if (res.success) {
+      const notSaved = describeAttendanceFailures(res.success ? res.data?.attendance : null, (id) => {
+        const st = enrolledStudents.find((x) => x.studentProfileId === id);
+        return st ? `${st.firstName} ${st.lastName}`.trim() : undefined;
+      });
+      if (res.success && notSaved) {
+        // Some rows saved, some did not — keep the form open so the coach can fix and save again.
+        setFormError(`${notSaved} The rest were saved. Fix the above and press Save again.`);
+      } else if (res.success) {
         setFormSuccess(true);
         setSelectedClassId('');
         setEnrolledStudents([]);
@@ -137,10 +151,14 @@ export default function AttendanceRegistry({ classes, initialLogs }: AttendanceR
           className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold border ${
             log.status === 'PRESENT'
               ? 'bg-green-50 text-green-700 border-green-100'
+              : log.status === 'LATE' || log.status === 'LEFT_EARLY'
+              ? 'bg-amber-50 text-amber-700 border-amber-100'
+              : log.status === 'EXCUSED'
+              ? 'bg-slate-50 text-slate-600 border-slate-200'
               : 'bg-red-50 text-red-700 border-red-100'
           }`}
         >
-          {log.status}
+          {attendanceLabel(log.status)}
         </span>
       ),
       feedback: <span className="text-text-secondary text-xs">{log.feedback || '—'}</span>,
@@ -235,25 +253,26 @@ export default function AttendanceRegistry({ classes, initialLogs }: AttendanceR
                         </div>
                         
                         {/* Status toggles */}
-                        <div className="flex bg-white rounded-lg border border-border overflow-hidden shadow-sm">
-                          <button
-                            type="button"
-                            onClick={() => handleStatusChange(student.studentProfileId, 'PRESENT')}
-                            className={`px-2.5 py-1 text-[10px] font-bold transition-all ${
-                              state.status === 'PRESENT' ? 'bg-green-600 text-white' : 'text-slate-500 hover:bg-slate-100'
-                            }`}
-                          >
-                            Present
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleStatusChange(student.studentProfileId, 'ABSENT')}
-                            className={`px-2.5 py-1 text-[10px] font-bold transition-all ${
-                              state.status === 'ABSENT' ? 'bg-red-600 text-white' : 'text-slate-500 hover:bg-slate-100'
-                            }`}
-                          >
-                            Absent
-                          </button>
+                        <div className="flex flex-wrap bg-white rounded-lg border border-border overflow-hidden shadow-sm" role="group" aria-label="Attendance status">
+                          {ATTENDANCE_STATUSES.map((st) => {
+                            const active = state.status === st;
+                            const tone =
+                              st === 'PRESENT' ? 'bg-green-600 text-white'
+                              : st === 'ABSENT' ? 'bg-red-600 text-white'
+                              : st === 'EXCUSED' ? 'bg-slate-600 text-white'
+                              : 'bg-amber-500 text-white';
+                            return (
+                              <button
+                                key={st}
+                                type="button"
+                                onClick={() => handleStatusChange(student.studentProfileId, st)}
+                                aria-pressed={active}
+                                className={`px-2.5 py-1 text-[10px] font-bold transition-all ${active ? tone : 'text-slate-500 hover:bg-slate-100'}`}
+                              >
+                                {attendanceLabel(st)}
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
 
@@ -267,7 +286,7 @@ export default function AttendanceRegistry({ classes, initialLogs }: AttendanceR
                       />
 
                       {/* Coach deduction confirmation required by specification */}
-                      {state.status === 'PRESENT' && (
+                      {isAttended(state.status) && (
                         <label className="flex items-center gap-2 mt-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold cursor-pointer">
                           <input
                             type="checkbox"

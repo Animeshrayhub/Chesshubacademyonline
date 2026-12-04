@@ -141,9 +141,11 @@ export function classroomReducer(
       return {
         ...state,
         version: nextVersion,
+        ...(action.studyExited ? { puzzle: null, game: null, curriculum: null } : {}),
         board: {
           ...state.board,
           fen: action.fen,
+          initialFen: action.initialFen || state.board.initialFen,
           currentMoveIndex: action.currentMoveIndex,
           moves: nextMoves,
           pgn: (action as any).pgn || buildPgnFromMoves(nextMoves),
@@ -209,6 +211,8 @@ export function classroomReducer(
         board: {
           ...state.board,
           fen: action.fen,
+          // The loaded game's own starting position (a PGN may start from a custom [FEN]).
+          initialFen: action.game?.initialFen || state.board.initialFen,
           moves: action.moves,
           currentMoveIndex: action.moves.length - 1,
           mode: action.game ? 'NORMAL_GAME' : state.board.mode,
@@ -224,6 +228,7 @@ export function classroomReducer(
         board: {
           ...state.board,
           fen: action.fen,
+          initialFen: action.curriculum ? action.fen : state.board.initialFen,
           mode: action.curriculum ? 'CURRICULUM' : state.board.mode,
         },
         updatedAt: action.timestamp,

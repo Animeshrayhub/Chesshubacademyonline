@@ -16,6 +16,13 @@ export class FakeDb {
   tables: Record<string, Row[]> = {};
   /** Throw this (as `{ data: null, error }`) from inserts into a table. */
   insertErrors: Record<string, any> = {};
+  /**
+   * A table CHECK constraint: called with the row about to be written (insert, or the row as it would
+   * look after an update); return an error object to refuse the write — exactly like Postgres does.
+   */
+  checks: Record<string, (row: Row) => any | null> = {};
+  /** Make every select on a table fail (e.g. to simulate an unreadable table). */
+  selectErrors: Record<string, any> = {};
   /** Runs right before an update is applied — lets a test simulate another instance writing first. */
   beforeUpdate?: (table: string) => void;
   log: Array<{ table: string; op: string }> = [];
@@ -23,6 +30,8 @@ export class FakeDb {
   reset() {
     this.tables = {};
     this.insertErrors = {};
+    this.checks = {};
+    this.selectErrors = {};
     this.beforeUpdate = undefined;
     this.log = [];
   }
@@ -57,6 +66,12 @@ class Query implements PromiseLike<any> {
   eq(col: string, val: any) { this.filters.push((r) => r[col] === val); return this; }
   is(col: string, val: any) { this.filters.push((r) => (r[col] ?? null) === val); return this; }
   in(col: string, vals: any[]) { this.filters.push((r) => vals.includes(r[col])); return this; }
+  /** PostgREST `or("a.eq.1,b.eq.2")` — only the `eq` form the app uses. */
+  or(expr: string) {
+    const parts = expr.split(',').map((p) => p.split('.eq.'));
+    this.filters.push((r) => parts.some(([col, val]) => String(r[col]) === val));
+    return this;
+  }
   order() { return this; }
   limit() { return this; }
   single() { this.single_ = true; return this; }
@@ -73,6 +88,8 @@ class Query implements PromiseLike<any> {
 
     let data: any;
     if (this.op === 'select') {
+      const selErr = this.db.selectErrors[this.table];
+      if (selErr) return { data: null, error: selErr };
       data = matches();
     } else if (this.op === 'insert' || this.op === 'upsert') {
       const err = this.db.insertErrors[this.table];
@@ -84,6 +101,8 @@ class Query implements PromiseLike<any> {
           return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint' } };
         }
         const row = { id: p.id ?? fakeUuid(), created_at: new Date().toISOString(), ...p };
+        const checkErr = this.db.checks[this.table]?.(row);
+        if (checkErr) return { data: null, error: checkErr };
         rows.push(row);
         inserted.push(row);
       }
@@ -91,6 +110,10 @@ class Query implements PromiseLike<any> {
     } else if (this.op === 'update') {
       this.db.beforeUpdate?.(this.table);
       const hit = matches();
+      for (const r of hit) {
+        const checkErr = this.db.checks[this.table]?.({ ...r, ...this.payload });
+        if (checkErr) return { data: null, error: checkErr };
+      }
       for (const r of hit) Object.assign(r, this.payload);
       data = this.wantRows ? hit : null;
     } else {

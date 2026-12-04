@@ -144,11 +144,15 @@ export async function mutateClassroomUndoAction(
 
 export async function mutateClassroomResetAction(
   sessionId: string,
-  expectedVersion?: number
+  expectedVersion?: number,
+  options?: { exitStudy?: boolean }
 ) {
   const g = await guard({ sessionId });
   if (!g.ok) return g.result;
-  return mutateClassroomReset(g.sessionId, g.auth.userId, g.auth.userRole, expectedVersion);
+  // Default (no options) = back to the loaded study's start; `exitStudy` = leave it for a standard board.
+  return mutateClassroomReset(g.sessionId, g.auth.userId, g.auth.userRole, expectedVersion, {
+    exitStudy: options?.exitStudy === true,
+  });
 }
 
 export async function mutateClassroomLockAction(
@@ -475,7 +479,7 @@ export async function mutateClassroomLowerStudentHandAction(
 export async function endClassroomSessionAction(
   classId: string,
   sessionId: string,
-  attendanceRecords?: Array<{ studentProfileId: string; status: 'PRESENT' | 'ABSENT' | 'LATE' | 'LEFT_EARLY'; feedback?: string }>,
+  attendanceRecords?: Array<{ studentProfileId: string; status: 'PRESENT' | 'ABSENT' | 'LATE' | 'LEFT_EARLY' | 'EXCUSED'; feedback?: string }>,
   mutationId?: string,
   reviewNotes?: string,
   actualDurationMinutes?: number,

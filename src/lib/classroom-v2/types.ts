@@ -162,7 +162,7 @@ export interface ClassroomSnapshot {
     reviewNotes?: string;
     actualDurationMinutes?: number;
     endedAt?: string;
-    attendanceRecords?: Array<{ studentProfileId: string; status: 'PRESENT' | 'ABSENT' | 'LATE' | 'LEFT_EARLY'; feedback?: string }>;
+    attendanceRecords?: Array<{ studentProfileId: string; status: 'PRESENT' | 'ABSENT' | 'LATE' | 'LEFT_EARLY' | 'EXCUSED'; feedback?: string }>;
   };
   updatedAt: string;
 }

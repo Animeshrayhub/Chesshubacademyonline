@@ -1,4 +1,5 @@
 import { createSupabaseAdmin } from '../supabase/admin';
+import { isAttended, ATTENDED_STATUSES } from '../classes/attendance';
 
 export interface OverviewReportData {
   studentCount: number;
@@ -93,7 +94,7 @@ export async function getOverviewReport(): Promise<OverviewReportData> {
   const studentCount = studentsRes.count ?? 0;
 
   const attendanceRecords = attendanceRes.data ?? [];
-  const attendancePresentCount = attendanceRecords.filter((r: any) => r.status === 'PRESENT').length;
+  const attendancePresentCount = attendanceRecords.filter((r: any) => isAttended(r.status)).length;
   const attendanceTotalRecords = attendanceRecords.length;
   const attendanceRate = attendanceTotalRecords > 0
     ? Math.round((attendancePresentCount / attendanceTotalRecords) * 100)
@@ -224,7 +225,7 @@ export async function getStudentReportRows(): Promise<StudentReportRow[]> {
     const { data: attendance } = await admin
       .from('class_attendance')
       .select('student_id')
-      .eq('status', 'PRESENT')
+      .in('status', [...ATTENDED_STATUSES])
       .in('student_id', profileIds);
 
     (attendance ?? []).forEach((a: any) => {
@@ -318,7 +319,7 @@ export async function getAttendanceReportRows(): Promise<AttendanceReportRow[]> 
       if (!classId) return;
       const cur = attendanceMap.get(classId) || { present: 0, total: 0 };
       cur.total++;
-      if (a.status === 'PRESENT') cur.present++;
+      if (isAttended(a.status)) cur.present++;
       attendanceMap.set(classId, cur);
     });
   }
@@ -756,7 +757,7 @@ export async function getKPIAnalyticsRows(): Promise<KPIAnalyticsRow[]> {
   const activeRate = students.length > 0 ? Math.round((activeStudents / students.length) * 100) : 0;
 
   const attendanceRecords = attendanceRes.data ?? [];
-  const presentCount = attendanceRecords.filter((r: any) => r.status === 'PRESENT').length;
+  const presentCount = attendanceRecords.filter((r: any) => isAttended(r.status)).length;
   const attendanceRate = attendanceRecords.length > 0 ? Math.round((presentCount / attendanceRecords.length) * 100) : 0;
 
   const homeworkRecords = homeworkRes.data ?? [];

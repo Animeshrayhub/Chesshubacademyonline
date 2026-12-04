@@ -54,7 +54,7 @@ export async function markClassAttendanceAction(
   classId: string,
   studentAttendance: Array<{
     studentProfileId: string;
-    status: 'PRESENT' | 'ABSENT' | 'CANCELLED' | 'RESCHEDULED';
+    status: 'PRESENT' | 'ABSENT' | 'LATE' | 'LEFT_EARLY' | 'EXCUSED' | 'CANCELLED' | 'RESCHEDULED';
     feedback?: string;
     confirmDeduction?: boolean;
   }>,
