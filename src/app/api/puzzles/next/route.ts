@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createServerClient } from '@/utils/supabaseServer';
+import { getCurrentUser } from '@/lib/supabase/auth';
 import { createSupabaseAdmin } from '@/lib/supabase/admin';
 import { fetchLichessDailyPuzzle } from '@/lib/puzzles/lichess';
 import type { PuzzleData } from '@/lib/puzzles/types';
@@ -324,16 +324,14 @@ const FALLBACK_PUZZLES: PuzzleData[] = [
   }
 ];
 
+const NO_STORE = { 'Cache-Control': 'private, no-store' };
+
 export async function GET(req: NextRequest) {
   try {
-    const supabase = createServerClient();
-    
-    // Optional student auth check: if authenticated, personalize by profile level; otherwise use requestedLevel/default
-    let user: any = null;
-    try {
-      const { data } = await supabase.auth.getUser();
-      user = data?.user || null;
-    } catch {}
+    const user = await getCurrentUser();
+    if (!user) {
+      return NextResponse.json({ error: 'Authentication required.' }, { status: 401, headers: NO_STORE });
+    }
 
     const searchParams = req.nextUrl.searchParams;
     const requestedLevel = searchParams.get('level'); // Beginner, Intermediate, Advanced, Expert, Master
@@ -386,10 +384,15 @@ export async function GET(req: NextRequest) {
 
         if (r2Results && r2Results.length > 0) {
           const chosen = r2Results[Math.floor(Math.random() * r2Results.length)];
-          return NextResponse.json({
-            ...chosen,
-            id: `${chosen.id}-${Date.now()}`,
-          });
+          return NextResponse.json(
+            {
+              ...chosen,
+              solution: [],
+              solutionWithheld: true,
+              id: `${chosen.id}-${Date.now()}`,
+            },
+            { headers: NO_STORE }
+          );
         }
       } catch (r2Err) {
         console.warn('[/api/puzzles/next] R2 fetch warning, using static fallback:', r2Err);
@@ -433,10 +436,12 @@ export async function GET(req: NextRequest) {
     // Modify the ID slightly to make it unique per fetch session
     const finalPuzzle = {
       ...selectedPuzzle,
+      solution: [],
+      solutionWithheld: true,
       id: `${selectedPuzzle.id}-${Date.now()}`
     };
 
-    return NextResponse.json(finalPuzzle);
+    return NextResponse.json(finalPuzzle, { headers: NO_STORE });
   } catch (error) {
     console.error('[/api/puzzles/next] Error generating next puzzle:', error);
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });

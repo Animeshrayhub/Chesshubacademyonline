@@ -1,18 +1,26 @@
 import type { Metadata } from 'next';
-import { Playfair_Display, Inter } from 'next/font/google';
+import localFont from 'next/font/local';
 import { Analytics } from '@vercel/analytics/react';
 import './globals.css';
 import { SITE_NAME, SITE_TAGLINE, SITE_URL, SITE_OG_IMAGE } from '@/constants/SITE';
 
-const playfair = Playfair_Display({
-  subsets: ['latin'],
+const playfair = localFont({
+  src: [
+    { path: './fonts/playfair-latin-400.woff2', weight: '400', style: 'normal' },
+    { path: './fonts/playfair-latin-600.woff2', weight: '600', style: 'normal' },
+    { path: './fonts/playfair-latin-700.woff2', weight: '700', style: 'normal' },
+    { path: './fonts/playfair-latin-800.woff2', weight: '800', style: 'normal' },
+  ],
   variable: '--font-playfair',
   display: 'swap',
-  weight: ['400', '600', '700', '800'],
 });
 
-const inter = Inter({
-  subsets: ['latin'],
+const inter = localFont({
+  src: [
+    { path: './fonts/inter-latin-400.woff2', weight: '400', style: 'normal' },
+    { path: './fonts/inter-latin-600.woff2', weight: '600', style: 'normal' },
+    { path: './fonts/inter-latin-700.woff2', weight: '700', style: 'normal' },
+  ],
   variable: '--font-inter',
   display: 'swap',
 });

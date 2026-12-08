@@ -103,11 +103,10 @@ export interface PuzzleSource {
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 export function getDifficultyLabel(rating: number): PuzzleData['difficulty'] {
-  if (rating < 1000) return 'Beginner';
-  if (rating < 1400) return 'Intermediate';
-  if (rating < 1800) return 'Advanced';
-  if (rating < 2200) return 'Expert';
-  return 'Master';
+  if (rating <= 1000) return 'Beginner';
+  if (rating <= 1600) return 'Intermediate';
+  if (rating <= 2200) return 'Advanced';
+  return 'Expert';
 }
 
 export function estimateSolveTime(numberOfMoves: number, rating: number): string {

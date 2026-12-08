@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { readFileSync, existsSync } from 'fs';
 import path from 'path';
+import { getCurrentUser } from '@/lib/supabase/auth';
 import {
   isR2Configured,
   getPuzzleById,
@@ -11,20 +12,13 @@ import {
 
 export const dynamic = 'force-dynamic';
 
+const NO_STORE = { 'Cache-Control': 'private, no-store' };
+
 /**
  * GET /api/puzzles/local
  *
- * Serves puzzles from Cloudflare R2 storage with local fallback.
- *
- * Query params:
- *   ?puzzleId=00008    - lookup specific puzzle by ID
- *   ?rating=800        - puzzles in rating band (800,1000,1200,1400,1600,1900,2200)
- *   ?theme=fork        - puzzles by theme (any of 73 themes)
- *   ?difficulty=Easy   - puzzles by difficulty name
- *   ?count=10          - how many to return (default 5, max 50)
- *   ?exclude=id1,id2   - puzzle IDs to exclude (already seen)
- *
- * Returns: { puzzles: (PuzzleData & CompactRaw)[], total: number, source: "r2" | "local" }
+ * Requires an authenticated user. Solutions are withheld — active puzzle solving
+ * must go through POST /api/puzzles/attempt.
  */
 
 const PUZZLES_DIR = path.join(process.cwd(), 'public', 'puzzles');
@@ -40,6 +34,11 @@ function loadLocalJson(filePath: string): any[] {
 
 export async function GET(request: Request) {
   try {
+    const user = await getCurrentUser();
+    if (!user) {
+      return NextResponse.json({ error: 'Authentication required.' }, { status: 401, headers: NO_STORE });
+    }
+
     const { searchParams } = new URL(request.url);
     const puzzleIdParam = searchParams.get('puzzleId') || searchParams.get('id');
     const ratingParam = searchParams.get('rating')?.toLowerCase() || '';
@@ -74,20 +73,16 @@ export async function GET(request: Request) {
       }
 
       if (r2Puzzles && r2Puzzles.length > 0) {
-        // Format for dual compatibility: provides both standard PuzzleData and legacy Compact properties
-        const enhanced = r2Puzzles.map((p) => ({
+        const sanitized = r2Puzzles.map((p) => ({
           ...p,
-          moves: [p.opponentMoveUci || '', ...(p.solution || [])].filter(Boolean).join(' '),
+          solution: [],
+          solutionWithheld: true,
           fen: p.preMoveFen || p.initialFen,
         }));
 
         return NextResponse.json(
-          { puzzles: enhanced, total: enhanced.length, source: 'r2' },
-          {
-            headers: {
-              'Cache-Control': 'public, max-age=60, stale-while-revalidate=300',
-            },
-          }
+          { puzzles: sanitized, total: sanitized.length, source: 'r2' },
+          { headers: NO_STORE }
         );
       }
     }
@@ -108,7 +103,8 @@ export async function GET(request: Request) {
 
     let puzzles: any[] = [];
     if (themeParam) {
-      const themePath = path.join(PUZZLES_DIR, 'by-theme', `${themeParam}.json`);
+      const safeTheme = themeParam.replace(/[^a-zA-Z0-9_-]/g, '');
+      const themePath = path.join(PUZZLES_DIR, 'by-theme', `${safeTheme}.json`);
       puzzles = loadLocalJson(themePath);
     } else {
       puzzles = loadLocalJson(path.join(PUZZLES_DIR, 'all.json'));
@@ -124,15 +120,18 @@ export async function GET(request: Request) {
       [puzzles[i], puzzles[j]] = [puzzles[j], puzzles[i]];
     }
 
-    const results = puzzles.slice(0, count);
+    const results = puzzles.slice(0, count).map((p: any) => {
+      const { moves: _moves, ...rest } = p;
+      return {
+        ...rest,
+        solution: [],
+        solutionWithheld: true,
+      };
+    });
 
     return NextResponse.json(
       { puzzles: results, total: puzzles.length, source: 'local' },
-      {
-        headers: {
-          'Cache-Control': 'public, max-age=60, stale-while-revalidate=300',
-        },
-      }
+      { headers: NO_STORE }
     );
   } catch (err: any) {
     console.error('[/api/puzzles/local] Error:', err);

@@ -1,5 +1,6 @@
 import type { PuzzleData, PuzzleSource } from './types';
 import { getDifficultyLabel } from './types';
+import { dayKey } from './rules';
 
 // ─── Lichess API Response Shape ───────────────────────────────────────────────
 
@@ -147,41 +148,73 @@ const OFFLINE_FALLBACK_PUZZLES: PuzzleData[] = [
 ];
 
 const LICHESS_DAILY_URL = 'https://lichess.org/api/puzzle/daily';
+const LICHESS_TIMEOUT_MS = 4500;
 
-/**
- * Fetches the official Lichess Daily Puzzle and normalizes it into PuzzleData.
- * Falls back to offline cached puzzles (strictly capped at 10) in case of API failure.
- */
-async function fetchLichessDailyPuzzle(): Promise<PuzzleData> {
-  const getFallbackPuzzle = async (): Promise<PuzzleData> => {
-    try {
-      const { fetchLocalPuzzle } = await import('./local');
-      const localP = await fetchLocalPuzzle();
-      if (localP) return localP;
-    } catch {}
-    const cappedFallbacks = OFFLINE_FALLBACK_PUZZLES.slice(0, 10);
-    const day = new Date().getDate();
-    return cappedFallbacks[day % cappedFallbacks.length];
-  };
+let dailyCache: { day: string; puzzle: PuzzleData; isFallback: boolean; cachedAt: number } | null = null;
 
+async function fetchWithTimeout(url: string, revalidateSeconds: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LICHESS_TIMEOUT_MS);
   try {
-    const res = await fetch(LICHESS_DAILY_URL, {
+    return await fetch(url, {
       headers: {
         Accept: 'application/json',
         ...(process.env.LICHESS_API_TOKEN
           ? { Authorization: `Bearer ${process.env.LICHESS_API_TOKEN}` }
           : {}),
       },
-      next: { revalidate: 1800 },
-    });
+      signal: controller.signal,
+      next: { revalidate: revalidateSeconds },
+    } as RequestInit);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Fetches the official Lichess Daily Puzzle and normalizes it into PuzzleData.
+ * Caches per academy day so every student receives the exact same puzzle all day.
+ * Falls back to deterministic day-indexed offline puzzles in case of API failure.
+ */
+async function fetchLichessDailyPuzzle(): Promise<PuzzleData> {
+  const today = dayKey();
+
+  // Serve cached daily puzzle for today (re-try live Lichess after 5 min if previous was fallback)
+  if (dailyCache && dailyCache.day === today) {
+    if (!dailyCache.isFallback || Date.now() - dailyCache.cachedAt < 5 * 60 * 1000) {
+      return dailyCache.puzzle;
+    }
+  }
+
+  const getFallbackPuzzle = async (): Promise<PuzzleData> => {
+    try {
+      const { fetchLocalPuzzle } = await import('./local');
+      const localP = await fetchLocalPuzzle();
+      if (localP) {
+        return { ...localP, puzzleDate: today };
+      }
+    } catch {}
+    const cappedFallbacks = OFFLINE_FALLBACK_PUZZLES.slice(0, 10);
+    const dayNum = parseInt(today.replace(/\D/g, ''), 10) || 1;
+    const picked = cappedFallbacks[dayNum % cappedFallbacks.length];
+    return { ...picked, puzzleDate: today };
+  };
+
+  try {
+    const res = await fetchWithTimeout(LICHESS_DAILY_URL, 1800);
 
     if (!res.ok) {
-      console.warn(`Lichess API returned status ${res.status}. Loading offline fallback puzzle.`);
-      return await getFallbackPuzzle();
+      console.warn(`Lichess API returned status ${res.status}. Loading deterministic daily fallback.`);
+      const fb = await getFallbackPuzzle();
+      dailyCache = { day: today, puzzle: fb, isFallback: true, cachedAt: Date.now() };
+      return fb;
     }
 
     const data: LichessPuzzleResponse = await res.json();
     const { puzzle, game } = data;
+    if (!puzzle?.id || !game?.pgn || !Array.isArray(puzzle.solution)) {
+      throw new Error('Malformed Lichess daily puzzle payload');
+    }
 
     // Replay PGN to initialPly position to get the FEN
     const { Chess } = await import('chess.js');
@@ -211,7 +244,7 @@ async function fetchLichessDailyPuzzle(): Promise<PuzzleData> {
     const opponentMoveUci = oppMove ? `${oppMove.from}${oppMove.to}${oppMove.promotion || ''}` : undefined;
     const opponentMoveSan = oppMove ? oppMove.san : undefined;
 
-    return {
+    const normalized: PuzzleData = {
       id: puzzle.id,
       source: 'lichess',
       initialFen,
@@ -224,11 +257,16 @@ async function fetchLichessDailyPuzzle(): Promise<PuzzleData> {
       opponentMoveUci,
       opponentMoveSan,
       externalUrl: `https://lichess.org/training/${puzzle.id}`,
-      puzzleDate: new Date().toISOString().split('T')[0],
+      puzzleDate: today,
     };
+
+    dailyCache = { day: today, puzzle: normalized, isFallback: false, cachedAt: Date.now() };
+    return normalized;
   } catch (err) {
     console.error('Failed to fetch from Lichess daily puzzle API, loading fallback:', err);
-    return await getFallbackPuzzle();
+    const fb = await getFallbackPuzzle();
+    dailyCache = { day: today, puzzle: fb, isFallback: true, cachedAt: Date.now() };
+    return fb;
   }
 }
 
@@ -241,15 +279,7 @@ export const lichessAdapter: PuzzleSource = {
  */
 export async function fetchLichessPuzzleById(id: string): Promise<PuzzleData | null> {
   try {
-    const res = await fetch(`https://lichess.org/api/puzzle/${id}`, {
-      headers: {
-        Accept: 'application/json',
-        ...(process.env.LICHESS_API_TOKEN
-          ? { Authorization: `Bearer ${process.env.LICHESS_API_TOKEN}` }
-          : {}),
-      },
-      next: { revalidate: 3600 },
-    });
+    const res = await fetchWithTimeout(`https://lichess.org/api/puzzle/${encodeURIComponent(id)}`, 3600);
 
     if (!res.ok) return null;
 

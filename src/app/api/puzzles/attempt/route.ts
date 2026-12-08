@@ -3,6 +3,7 @@ import { getCurrentUser } from '@/lib/supabase/auth';
 import { createSupabaseAdmin } from '@/lib/supabase/admin';
 import { recordStudentActivity } from '@/lib/activity';
 import {
+  getAnalyticsView,
   getStatsView,
   giveUp,
   requestHint,
@@ -102,6 +103,8 @@ export async function POST(req: NextRequest) {
           theme: typeof body.theme === 'string' ? body.theme.slice(0, 40) : undefined,
           tier: typeof body.tier === 'string' ? body.tier.slice(0, 20) : undefined,
           rating: typeof body.rating === 'number' ? body.rating : undefined,
+          minRating: typeof body.minRating === 'number' ? body.minRating : undefined,
+          maxRating: typeof body.maxRating === 'number' ? body.maxRating : undefined,
           exclude: Array.isArray(body.exclude) ? body.exclude : undefined,
           index: typeof body.index === 'number' ? body.index : undefined,
           puzzleId: typeof body.puzzleId === 'string' ? body.puzzleId.slice(0, 80) : undefined,
@@ -137,6 +140,11 @@ export async function POST(req: NextRequest) {
       }
       case 'stats': {
         const r = await getStatsView(ctx);
+        if (!r.ok) return failure(r);
+        return json({ success: true, ...r });
+      }
+      case 'analytics': {
+        const r = await getAnalyticsView(ctx);
         if (!r.ok) return failure(r);
         return json({ success: true, ...r });
       }

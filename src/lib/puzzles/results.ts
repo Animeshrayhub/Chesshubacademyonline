@@ -6,6 +6,7 @@ import {
   type Result,
 } from '../errors';
 import type { DbPuzzleResult, PuzzleResult, StudentPuzzleStats } from './types';
+import { DIFFICULTY_LEVELS, getDifficultyForRating, getThemeLabel } from './config';
 
 // ─── Save Puzzle Result ───────────────────────────────────────────────────────
 
@@ -310,6 +311,152 @@ export async function togglePuzzleFavourite(
       error: new InternalServerError(
         error instanceof Error ? error.message : 'Unknown error'
       ),
+    };
+  }
+}
+
+// ─── Student Puzzle Analytics (no schema changes) ─────────────────────────────
+
+export interface ThemePerformanceRow {
+  theme: string;
+  label: string;
+  attempted: number;
+  solved: number;
+  accuracy: number;
+}
+
+export interface DifficultyPerformanceRow {
+  tier: string;
+  label: string;
+  rangeLabel: string;
+  attempted: number;
+  solved: number;
+  accuracy: number;
+}
+
+export interface TrainingHistoryItem {
+  id: string;
+  puzzleId: string;
+  puzzleSource: string;
+  puzzleRating: number | null;
+  themes: string[];
+  solved: boolean;
+  attempts: number;
+  accuracy: number | null;
+  timeSeconds: number | null;
+  solvedAt: string;
+}
+
+export interface StudentPuzzleAnalytics {
+  totalAttempted: number;
+  correctAnswers: number;
+  incorrectAnswers: number;
+  accuracyPercentage: number;
+  themePerformance: ThemePerformanceRow[];
+  difficultyPerformance: DifficultyPerformanceRow[];
+  recentHistory: TrainingHistoryItem[];
+}
+
+export function buildAnalyticsFromRows(rows: DbPuzzleResult[]): StudentPuzzleAnalytics {
+  const totalAttempted = rows.length;
+  const correctAnswers = rows.filter((r) => r.solved).length;
+  const incorrectAnswers = totalAttempted - correctAnswers;
+  const accuracyPercentage = totalAttempted > 0 ? Math.round((correctAnswers / totalAttempted) * 100) : 0;
+
+  const themeMap = new Map<string, { attempted: number; solved: number }>();
+  const diffMap = new Map<string, { attempted: number; solved: number }>();
+  for (const lvl of DIFFICULTY_LEVELS) {
+    diffMap.set(lvl.id, { attempted: 0, solved: 0 });
+  }
+
+  for (const r of rows) {
+    const rating = typeof r.puzzle_rating === 'number' ? r.puzzle_rating : 1200;
+    const lvl = getDifficultyForRating(rating);
+    const dEntry = diffMap.get(lvl.id)!;
+    dEntry.attempted += 1;
+    if (r.solved) dEntry.solved += 1;
+
+    const themes = Array.isArray(r.puzzle_themes) ? r.puzzle_themes : [];
+    for (const rawTheme of themes) {
+      const th = String(rawTheme).trim();
+      if (!th || th === 'master' || th === 'masterVsMaster') continue;
+      const cur = themeMap.get(th) || { attempted: 0, solved: 0 };
+      cur.attempted += 1;
+      if (r.solved) cur.solved += 1;
+      themeMap.set(th, cur);
+    }
+  }
+
+  const themePerformance: ThemePerformanceRow[] = Array.from(themeMap.entries())
+    .map(([theme, v]) => ({
+      theme,
+      label: getThemeLabel(theme),
+      attempted: v.attempted,
+      solved: v.solved,
+      accuracy: v.attempted > 0 ? Math.round((v.solved / v.attempted) * 100) : 0,
+    }))
+    .sort((a, b) => b.attempted - a.attempted)
+    .slice(0, 16);
+
+  const difficultyPerformance: DifficultyPerformanceRow[] = DIFFICULTY_LEVELS.map((lvl) => {
+    const v = diffMap.get(lvl.id) || { attempted: 0, solved: 0 };
+    return {
+      tier: lvl.id,
+      label: lvl.label,
+      rangeLabel: lvl.rangeLabel,
+      attempted: v.attempted,
+      solved: v.solved,
+      accuracy: v.attempted > 0 ? Math.round((v.solved / v.attempted) * 100) : 0,
+    };
+  });
+
+  const recentHistory: TrainingHistoryItem[] = rows.slice(0, 15).map((r) => ({
+    id: r.id,
+    puzzleId: r.puzzle_id,
+    puzzleSource: r.puzzle_source,
+    puzzleRating: r.puzzle_rating,
+    themes: Array.isArray(r.puzzle_themes) ? r.puzzle_themes : [],
+    solved: r.solved,
+    attempts: r.attempts,
+    accuracy: r.accuracy,
+    timeSeconds: r.time_seconds,
+    solvedAt: r.solved_at,
+  }));
+
+  return {
+    totalAttempted,
+    correctAnswers,
+    incorrectAnswers,
+    accuracyPercentage,
+    themePerformance,
+    difficultyPerformance,
+    recentHistory,
+  };
+}
+
+export async function getStudentPuzzleAnalytics(
+  admin: AdminLike,
+  studentProfileId: string,
+  limit = 500
+): Promise<Result<StudentPuzzleAnalytics>> {
+  try {
+    const { data, error } = await admin
+      .from('puzzle_results')
+      .select('id, puzzle_source, puzzle_id, puzzle_rating, puzzle_themes, solved_at, attempts, solved, time_seconds, accuracy')
+      .eq('student_id', studentProfileId)
+      .order('solved_at', { ascending: false })
+      .limit(limit);
+
+    if (error) {
+      return { success: false, error: new DatabaseError('Failed to fetch puzzle analytics', error) };
+    }
+
+    return { success: true, data: buildAnalyticsFromRows((data ?? []) as DbPuzzleResult[]) };
+  } catch (error) {
+    if (error instanceof BaseError) return { success: false, error };
+    return {
+      success: false,
+      error: new InternalServerError(error instanceof Error ? error.message : 'Unknown error'),
     };
   }
 }

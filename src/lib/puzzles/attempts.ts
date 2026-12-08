@@ -28,7 +28,8 @@ import {
   type ResolvedPuzzle,
   type ResolverDeps,
 } from './resolver';
-import { readPuzzleHistory, readSolvedPuzzleIds, saveResultRow } from './results';
+import { readPuzzleHistory, readSolvedPuzzleIds, saveResultRow, getStudentPuzzleAnalytics, type StudentPuzzleAnalytics } from './results';
+import { DIFFICULTY_BY_ID, getDifficultyRange, type DifficultyTierId } from './config';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -50,6 +51,8 @@ export interface StartInput {
   tier?: string;
   /** Asks for puzzles near this rating. Only chooses difficulty — it is never used for rewards. */
   rating?: number;
+  minRating?: number;
+  maxRating?: number;
   exclude?: string[];
   /** Mistakes mode: cycle position, or an exact puzzle to review. */
   index?: number;
@@ -250,16 +253,23 @@ export async function startAttempt(ctx: Ctx, input: StartInput): Promise<StartRe
     const soft = sanitizeIds(input.exclude);
 
     const tier = (input.tier || 'AUTO').toUpperCase();
+    const tierRange = getDifficultyRange(tier);
+    const explicitMin = clampRating(input.minRating);
+    const explicitMax = clampRating(input.maxRating);
+    const minRating = explicitMin ?? tierRange?.min;
+    const maxRating = explicitMax ?? tierRange?.max;
+
+    const tierTarget = (tier in DIFFICULTY_BY_ID) ? DIFFICULTY_BY_ID[tier as DifficultyTierId].targetRating : undefined;
     const target =
-      TIER_RATING[tier] ?? clampRating(input.rating) ?? (typeof stats.tacticalRating === 'number' ? stats.tacticalRating : 1200);
+      tierTarget ?? clampRating(input.rating) ?? TIER_RATING[tier] ?? (typeof stats.tacticalRating === 'number' ? stats.tacticalRating : 1200);
 
     const category = (input.category || 'TACTICS').toUpperCase();
     let picked = await pickPuzzle(
-      { category, theme: input.theme, targetRating: target, exclude: new Set([...soft, ...hard]) },
+      { category, theme: input.theme, targetRating: target, minRating, maxRating, exclude: new Set([...soft, ...hard]) },
       deps
     );
     if (!picked.ok && picked.reason === 'exhausted' && soft.length > 0) {
-      picked = await pickPuzzle({ category, theme: input.theme, targetRating: target, exclude: hard }, deps);
+      picked = await pickPuzzle({ category, theme: input.theme, targetRating: target, minRating, maxRating, exclude: hard }, deps);
     }
     if (!picked.ok) {
       return picked.reason === 'exhausted'
@@ -730,4 +740,14 @@ export async function getStatsView(ctx: Ctx): Promise<{ ok: true; stats: PublicP
   const read = await readStudentStats(ctx.admin, ctx.profileId);
   if (!read) return fail('profile_not_found', 'Student profile not found.', 404);
   return { ok: true, stats: publicPuzzleStats(read.stats, dayKey(nowOf(ctx))) };
+}
+
+export async function getAnalyticsView(
+  ctx: Ctx
+): Promise<{ ok: true; stats: PublicPuzzleStats; analytics: StudentPuzzleAnalytics } | Failure> {
+  const read = await readStudentStats(ctx.admin, ctx.profileId);
+  if (!read) return fail('profile_not_found', 'Student profile not found.', 404);
+  const res = await getStudentPuzzleAnalytics(ctx.admin, ctx.profileId);
+  if (!res.success) return fail('analytics_unavailable', 'Could not load puzzle analytics right now.', 503);
+  return { ok: true, stats: publicPuzzleStats(read.stats, dayKey(nowOf(ctx))), analytics: res.data };
 }

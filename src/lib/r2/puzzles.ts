@@ -5,6 +5,7 @@ import { getR2Client, getR2BucketName, isR2Configured } from './client';
 export { isR2Configured, getR2Client, getR2BucketName };
 import type { PuzzleData } from '../puzzles/types';
 import { getDifficultyLabel } from '../puzzles/types';
+import { getR2BandsForRange } from '../puzzles/config';
 
 export interface CompactPuzzle {
   id: string;
@@ -268,6 +269,8 @@ export async function getPuzzlesByRatingBand(
     count?: number;
     shardIndex?: number;
     excludeIds?: string[];
+    minRating?: number;
+    maxRating?: number;
   }
 ): Promise<PuzzleData[]> {
   const manifest = await getR2Manifest();
@@ -277,44 +280,111 @@ export async function getPuzzlesByRatingBand(
   if (!bandInfo || bandInfo.shards === 0) return [];
 
   const count = Math.min(50, Math.max(1, options?.count || 5));
-  const targetShard = options?.shardIndex !== undefined
-    ? Math.min(bandInfo.shards - 1, Math.max(0, options.shardIndex))
-    : Math.floor(Math.random() * bandInfo.shards);
-
-  const shardNumStr = String(targetShard).padStart(4, '0');
-  const shardKey = `canonical/rating/${bandKey}/shard_${shardNumStr}.json.gz`;
-
-  const shardData = await fetchR2Json<CompactPuzzle[]>(shardKey);
-  if (!shardData || shardData.length === 0) return [];
-
   const excludeSet = new Set(options?.excludeIds || []);
-  let pool = shardData.filter((p) => !excludeSet.has(p.id));
-  if (pool.length === 0) pool = shardData;
+  const minR = options?.minRating;
+  const maxR = options?.maxRating;
 
-  // Shuffle pool
-  for (let i = pool.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [pool[i], pool[j]] = [pool[j], pool[i]];
+  // Try up to 4 different shards so excluded puzzles don't force repeats
+  const shardIndices: number[] = [];
+  if (options?.shardIndex !== undefined) {
+    shardIndices.push(Math.min(bandInfo.shards - 1, Math.max(0, options.shardIndex)));
+  } else {
+    const maxAttempts = Math.min(4, bandInfo.shards);
+    const seenShards = new Set<number>();
+    while (seenShards.size < maxAttempts) {
+      seenShards.add(Math.floor(Math.random() * bandInfo.shards));
+    }
+    shardIndices.push(...seenShards);
   }
 
-  const selected = pool.slice(0, count);
   const normalized: PuzzleData[] = [];
-  for (const item of selected) {
-    const p = normalizeR2Puzzle(item);
-    if (p) normalized.push(p);
+
+  for (const targetShard of shardIndices) {
+    if (normalized.length >= count) break;
+    const shardNumStr = String(targetShard).padStart(4, '0');
+    const shardKey = `canonical/rating/${bandKey}/shard_${shardNumStr}.json.gz`;
+
+    const shardData = await fetchR2Json<CompactPuzzle[]>(shardKey);
+    if (!shardData || shardData.length === 0) continue;
+
+    const pool = shardData.filter((p) => {
+      if (excludeSet.has(p.id)) return false;
+      if (minR !== undefined && p.rating < minR) return false;
+      if (maxR !== undefined && p.rating > maxR) return false;
+      return true;
+    });
+    if (pool.length === 0) continue;
+
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+
+    for (const item of pool) {
+      if (normalized.length >= count) break;
+      const p = normalizeR2Puzzle(item);
+      if (p) {
+        normalized.push(p);
+        excludeSet.add(p.id);
+      }
+    }
   }
 
   return normalized;
 }
 
 /**
+ * Fetches puzzles within a [minRating, maxRating] range across all matching R2 bands.
+ */
+export async function getPuzzlesByRatingRange(
+  minRating: number,
+  maxRating: number,
+  options?: {
+    count?: number;
+    excludeIds?: string[];
+  }
+): Promise<PuzzleData[]> {
+  const bands = getR2BandsForRange(minRating, maxRating);
+  if (bands.length === 0) return [];
+
+  const shuffledBands = [...bands];
+  for (let i = shuffledBands.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [shuffledBands[i], shuffledBands[j]] = [shuffledBands[j], shuffledBands[i]];
+  }
+
+  const count = Math.min(50, Math.max(1, options?.count || 5));
+  const excludeIds = [...(options?.excludeIds || [])];
+  const results: PuzzleData[] = [];
+
+  for (const bandKey of shuffledBands) {
+    if (results.length >= count) break;
+    const batch = await getPuzzlesByRatingBand(bandKey, {
+      count: count - results.length,
+      excludeIds,
+      minRating,
+      maxRating,
+    });
+    for (const p of batch) {
+      results.push(p);
+      excludeIds.push(p.id);
+    }
+  }
+
+  return results;
+}
+
+/**
  * Fetches puzzles for a specific theme using the theme index.
+ * Strictly respects minRating/maxRating (or ratingBand) without silently dropping the filter.
  */
 export async function getPuzzlesByTheme(
   theme: string,
   options?: {
     ratingBand?: string;
     targetRating?: number;
+    minRating?: number;
+    maxRating?: number;
     count?: number;
     excludeIds?: string[];
   }
@@ -328,12 +398,18 @@ export async function getPuzzlesByTheme(
   }
 
   let filteredEntries = themeIndex.entries;
+  const minR = options?.minRating;
+  const maxR = options?.maxRating;
 
-  // Filter by rating band if specified
-  const targetBand = options?.ratingBand || (options?.targetRating ? getRatingBandKey(options.targetRating) : undefined);
-  if (targetBand) {
-    const inBand = themeIndex.entries.filter((e) => e.b === targetBand);
-    if (inBand.length > 0) {
+  if (minR !== undefined && maxR !== undefined) {
+    const allowedBands = new Set(getR2BandsForRange(minR, maxR));
+    filteredEntries = themeIndex.entries.filter((e) => allowedBands.has(e.b));
+    if (filteredEntries.length === 0) return [];
+  } else {
+    const targetBand = options?.ratingBand || (options?.targetRating ? getRatingBandKey(options.targetRating) : undefined);
+    if (targetBand) {
+      const inBand = themeIndex.entries.filter((e) => e.b === targetBand);
+      if (inBand.length === 0) return [];
       filteredEntries = inBand;
     }
   }
@@ -350,15 +426,22 @@ export async function getPuzzlesByTheme(
 
   const results: PuzzleData[] = [];
   const fetchedShards = new Map<string, CompactPuzzle[]>();
+  const themeLower = themeClean.toLowerCase();
+  let shardFetches = 0;
 
   for (const entry of shuffledEntries) {
     if (results.length >= count) break;
+    // Cap R2 shard fetches per request for latency safety
+    if (shardFetches >= 12 && !fetchedShards.has(`canonical/rating/${entry.b}/shard_${String(entry.s).padStart(4, '0')}.json.gz`)) {
+      continue;
+    }
 
     const shardNumStr = String(entry.s).padStart(4, '0');
     const shardKey = `canonical/rating/${entry.b}/shard_${shardNumStr}.json.gz`;
 
     let shardPuzzles = fetchedShards.get(shardKey);
     if (!shardPuzzles) {
+      shardFetches++;
       const fetched = await fetchR2Json<CompactPuzzle[]>(shardKey);
       if (fetched) {
         shardPuzzles = fetched;
@@ -368,12 +451,15 @@ export async function getPuzzlesByTheme(
 
     if (shardPuzzles && shardPuzzles[entry.i]) {
       const raw = shardPuzzles[entry.i];
-      if (!excludeSet.has(raw.id)) {
-        const norm = normalizeR2Puzzle(raw);
-        if (norm) {
-          results.push(norm);
-          excludeSet.add(raw.id);
-        }
+      if (excludeSet.has(raw.id)) continue;
+      if (minR !== undefined && raw.rating < minR) continue;
+      if (maxR !== undefined && raw.rating > maxR) continue;
+      if (!Array.isArray(raw.themes) || !raw.themes.some((t) => t.toLowerCase() === themeLower)) continue;
+
+      const norm = normalizeR2Puzzle(raw);
+      if (norm) {
+        results.push(norm);
+        excludeSet.add(raw.id);
       }
     }
   }

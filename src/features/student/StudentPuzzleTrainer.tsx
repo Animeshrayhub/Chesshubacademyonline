@@ -8,6 +8,16 @@ import { playChessSound } from '@/utils/chessAudio';
 import { findMatchingLegalMove, type MatchedMove } from '@/lib/puzzles/moves';
 import ChessCoachAvatar, { CoachAvatarState } from '@/components/dashboard/ui/ChessCoachAvatar';
 import { customChessPieces } from '@/components/dashboard/ui/ChessPieces';
+import PuzzleAnalyticsPanel from '@/features/student/PuzzleAnalyticsPanel';
+import {
+  DIFFICULTY_LEVELS,
+  LICHESS_THEMES,
+  THEME_GROUPS,
+  getThemeLabel,
+  type DifficultySelection,
+  type ThemeGroupId,
+} from '@/lib/puzzles/config';
+import type { StudentPuzzleAnalytics } from '@/lib/puzzles/results';
 
 const ChessboardComponent = dynamic(
   () => import('react-chessboard').then((mod) => wrapChessboard(mod.Chessboard)),
@@ -80,39 +90,20 @@ function buildSolutionFens(initialFen: string, solutionMoves: string[]): string[
   }
 }
 
-export type TrainerMode = 'daily' | 'unlimited' | 'theme' | 'rating' | 'mistakes';
+export type TrainerMode = 'daily' | 'unlimited' | 'theme' | 'rating' | 'mistakes' | 'analytics';
 
 export const THEME_LIST = [
   { id: 'ALL', label: 'All Motifs', icon: '⚡' },
-  { id: 'fork', label: 'Fork Tactics', icon: '🍴' },
-  { id: 'pin', label: 'Pin Tactics', icon: '📌' },
-  { id: 'skewer', label: 'Skewer', icon: '🍢' },
-  { id: 'mateIn1', label: 'Mate in 1', icon: '⚡' },
-  { id: 'mateIn2', label: 'Mate in 2', icon: '👑' },
-  { id: 'mateIn3', label: 'Mate in 3', icon: '🏆' },
-  { id: 'discoveredAttack', label: 'Discovered Attack', icon: '🔍' },
-  { id: 'doubleCheck', label: 'Double Check', icon: '⚔️' },
-  { id: 'sacrifice', label: 'Sacrifice', icon: '💥' },
-  { id: 'deflection', label: 'Deflection', icon: '🔀' },
-  { id: 'hangingPiece', label: 'Hanging Piece', icon: '🎯' },
-  { id: 'endgame', label: 'Endgame', icon: '🏁' },
-  { id: 'backRankMate', label: 'Back Rank Mate', icon: '🏰' },
-  { id: 'interference', label: 'Interference', icon: '🛑' },
-  { id: 'attraction', label: 'Attraction', icon: '🧲' },
-  { id: 'clearance', label: 'Clearance', icon: '🧹' },
-  { id: 'overload', label: 'Overloaded Piece', icon: '⚖️' },
-  { id: 'trappedPiece', label: 'Trapped Piece', icon: '🕸️' },
-  { id: 'quietMove', label: 'Quiet Move', icon: '🤫' },
-  { id: 'zugzwang', label: 'Zugzwang', icon: '⏳' },
+  ...LICHESS_THEMES.map((t) => ({ id: t.id, label: t.label, icon: t.icon })),
 ];
 
 export const DIFFICULTY_TIERS = [
-  { id: 'AUTO', label: 'Adaptive (My Rating)', icon: '🎯' },
-  { id: 'BEGINNER', label: 'Beginner (<1000)', icon: '🌱' },
-  { id: 'INTERMEDIATE', label: 'Intermediate (1000-1400)', icon: '⚔️' },
-  { id: 'ADVANCED', label: 'Advanced (1400-1800)', icon: '🔥' },
-  { id: 'EXPERT', label: 'Expert (1800-2200)', icon: '💎' },
-  { id: 'MASTER', label: 'Master (2200+)', icon: '👑' },
+  { id: 'AUTO', label: 'Adaptive (Auto)', icon: '🎯' },
+  ...DIFFICULTY_LEVELS.map((d) => ({
+    id: d.id,
+    label: `${d.label} (${d.rangeLabel})`,
+    icon: d.icon,
+  })),
 ];
 
 /** The browser's view of a puzzle that is open: no solution, no themes (they would give the answer away). */
@@ -134,9 +125,17 @@ export default function StudentPuzzleTrainer() {
   const [practiceMode, setPracticeMode] = useState<TrainerMode>('daily');
   const [selectedCategory, setSelectedCategory] = useState<PuzzleCategory>('TACTICS');
   const [selectedTheme, setSelectedTheme] = useState<string>('ALL');
-  const [difficultyTier, setDifficultyTier] = useState<'AUTO' | 'BEGINNER' | 'INTERMEDIATE' | 'ADVANCED' | 'EXPERT' | 'MASTER'>('AUTO');
+  const [activeThemeGroup, setActiveThemeGroup] = useState<ThemeGroupId>('TACTICAL');
+  const [difficultyTier, setDifficultyTier] = useState<DifficultySelection>('AUTO');
+  const [trainingMode, setTrainingMode] = useState<'AUTOMATIC' | 'MANUAL'>('AUTOMATIC');
+  const [boardFlipped, setBoardFlipped] = useState(false);
   const [categoryIndex, setCategoryIndex] = useState(0);
   const seenPuzzlesRef = useRef<string[]>([]);
+
+  const [analytics, setAnalytics] = useState<StudentPuzzleAnalytics | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [bestStreak, setBestStreak] = useState(0);
+  const [ratingEarned, setRatingEarned] = useState(false);
 
   const [currentPuzzle, setCurrentPuzzle] = useState<LichessPuzzle | null>(null);
   const [loading, setLoading] = useState(true);
@@ -369,13 +368,25 @@ export default function StudentPuzzleTrainer() {
   const applyStats = useCallback((st: any) => {
     if (!st) return;
     if (typeof st.tacticalRating === 'number') setStudentRating(st.tacticalRating);
+    if (typeof st.ratingEarned === 'boolean') setRatingEarned(st.ratingEarned);
     if (typeof st.currentStreak === 'number') setStreak(st.currentStreak);
+    if (typeof st.bestStreak === 'number') setBestStreak(st.bestStreak);
     if (typeof st.totalSolved === 'number') setPuzzlesSolved(st.totalSolved);
     if (typeof st.totalAttempted === 'number') setPuzzlesAttempted(st.totalAttempted);
     if (Array.isArray(st.reviewMistakes)) setMistakesQueue(st.reviewMistakes);
     if (typeof st.todaySolved === 'number') setTodaySolved(st.todaySolved);
     if (typeof st.dailyGoalAchieved === 'boolean') setDailyGoalAchieved(st.dailyGoalAchieved);
   }, []);
+
+  const loadAnalytics = useCallback(async () => {
+    setAnalyticsLoading(true);
+    const res = await attemptApi({ action: 'analytics' });
+    if (res.ok) {
+      applyStats(res.data.stats);
+      if (res.data.analytics) setAnalytics(res.data.analytics);
+    }
+    setAnalyticsLoading(false);
+  }, [applyStats]);
 
   /** Show a puzzle the server has just opened (or re-opened after a refresh). */
   const applyAttempt = useCallback((a: any, stats: any, resumed: boolean) => {
@@ -432,12 +443,21 @@ export default function StudentPuzzleTrainer() {
       moveBusyRef.current = false;
       setMoveBusy(false);
 
+      const activeTier =
+        trainingMode === 'MANUAL' && difficultyTier !== 'AUTO' && difficultyTier !== 'ALL'
+          ? difficultyTier
+          : 'AUTO';
+      const activeTheme =
+        (mode === 'theme' || mode === 'rating' || mode === 'unlimited') && selectedTheme !== 'ALL'
+          ? selectedTheme
+          : undefined;
+
       const res = await attemptApi({
         action: 'start',
         mode,
         category,
-        theme: (mode === 'theme' || mode === 'unlimited') && selectedTheme !== 'ALL' ? selectedTheme : undefined,
-        tier: mode === 'rating' ? difficultyTier : 'AUTO',
+        theme: activeTheme,
+        tier: activeTier,
         rating: Math.max(400, ratingRef.current + ladderRef.current),
         exclude: seenPuzzlesRef.current.slice(-25),
         index: idx,
@@ -483,7 +503,7 @@ export default function StudentPuzzleTrainer() {
       applyAttempt(res.data.attempt, res.data.stats, false);
       setLoading(false);
     },
-    [difficultyTier, selectedTheme, clearAnimationInterval, applyStats, applyAttempt]
+    [difficultyTier, trainingMode, selectedTheme, clearAnimationInterval, applyStats, applyAttempt]
   );
 
   // On opening the page: FIRST pick up a puzzle that was left open (a refresh must not reset the
@@ -518,8 +538,12 @@ export default function StudentPuzzleTrainer() {
       skipAutoStartOnce.current = false;
       return;
     }
+    if (practiceMode === 'analytics') {
+      loadAnalytics();
+      return;
+    }
     fetchPuzzle(practiceMode, selectedCategory, categoryIndex);
-  }, [bootstrapped, practiceMode, selectedCategory, categoryIndex, selectedTheme, difficultyTier, reloadTick, fetchPuzzle]);
+  }, [bootstrapped, practiceMode, selectedCategory, categoryIndex, selectedTheme, difficultyTier, trainingMode, reloadTick, fetchPuzzle, loadAnalytics]);
 
   // ── Moves ──────────────────────────────────────────────────────────────────
 
@@ -1003,57 +1027,197 @@ export default function StudentPuzzleTrainer() {
     ? 'idle'
     : 'puzzle_start';
 
+  const baseOrientation = currentPuzzle?.sideToMove === 'black' ? 'black' : 'white';
+  const effectiveOrientation = boardFlipped
+    ? (baseOrientation === 'white' ? 'black' : 'white')
+    : baseOrientation;
+
+  const accuracyPct = puzzlesAttempted > 0 ? Math.round((puzzlesSolved / puzzlesAttempted) * 100) : 0;
+
   return (
     <div className="space-y-5">
       {/* ── Mode Navigation Bar ── */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 flex flex-wrap items-center gap-2">
-        {[
-          { id: 'daily',    label: 'Daily Challenge', icon: '⭐', color: 'amber'   },
-          { id: 'unlimited', label: 'Random Practice', icon: '♾️', color: 'purple' },
-          { id: 'theme',    label: 'By Theme',         icon: '🎯', color: 'blue'   },
-          { id: 'rating',   label: 'By Difficulty',    icon: '📊', color: 'emerald'},
-          { id: 'mistakes', label: `Review Mistakes${mistakesQueue.length > 0 ? ` (${mistakesQueue.length})` : ''}`, icon: '🔁', color: 'red' },
-        ].map((m) => {
-          const active = practiceMode === m.id;
-          const colorMap: Record<string, string> = {
-            amber:   'bg-amber-500 text-slate-950 shadow-gold border-amber-400',
-            purple:  'bg-purple-600 text-white border-purple-500',
-            blue:    'bg-blue-600 text-white border-blue-500',
-            emerald: 'bg-emerald-600 text-white border-emerald-500',
-            red:     'bg-red-600 text-white border-red-500',
-          };
-          return (
+      <div className="bg-[#0c0d10] border border-neutral-800 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2 shadow-lg">
+        <div className="flex flex-wrap items-center gap-2">
+          {[
+            { id: 'daily', label: 'Daily Puzzle', icon: '⭐', activeClass: 'bg-amber-500 text-black border-amber-400 shadow-gold' },
+            { id: 'theme', label: 'By Theme', icon: '🎯', activeClass: 'bg-white text-black border-white' },
+            { id: 'rating', label: 'By Difficulty', icon: '📊', activeClass: 'bg-emerald-500 text-black border-emerald-400' },
+            { id: 'unlimited', label: 'Random Practice', icon: '♾️', activeClass: 'bg-amber-500/20 text-amber-300 border-amber-400/60' },
+            { id: 'mistakes', label: `Review Mistakes${mistakesQueue.length > 0 ? ` (${mistakesQueue.length})` : ''}`, icon: '🔁', activeClass: 'bg-rose-600 text-white border-rose-500' },
+            { id: 'analytics', label: 'Progress & Stats', icon: '📈', activeClass: 'bg-amber-500 text-black border-amber-400' },
+          ].map((m) => {
+            const active = practiceMode === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => {
+                  const newMode = m.id as TrainerMode;
+                  setPracticeMode(newMode);
+                  setCategoryIndex(0);
+                  if (newMode === 'rating' && trainingMode === 'AUTOMATIC' && difficultyTier === 'AUTO') {
+                    setTrainingMode('MANUAL');
+                    setDifficultyTier('BEGINNER');
+                  }
+                  bump();
+                }}
+                className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-1.5 border ${
+                  active ? m.activeClass : 'bg-neutral-900 text-neutral-300 hover:bg-neutral-800 border-neutral-800'
+                }`}
+              >
+                <span>{m.icon}</span>
+                <span>{m.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Manual vs Automatic Difficulty Progression Toggle */}
+        {practiceMode !== 'daily' && practiceMode !== 'mistakes' && practiceMode !== 'analytics' && (
+          <div className="flex items-center gap-1 bg-neutral-950 border border-neutral-800 rounded-xl p-1">
             <button
-              key={m.id}
               type="button"
               onClick={() => {
-                const newMode = m.id as TrainerMode;
-                setPracticeMode(newMode);
-                setCategoryIndex(0);
+                setTrainingMode('AUTOMATIC');
+                setDifficultyTier('AUTO');
                 bump();
               }}
-              className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-1.5 border ${
-                active ? colorMap[m.color] : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border-slate-700'
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+                trainingMode === 'AUTOMATIC'
+                  ? 'bg-emerald-500 text-black'
+                  : 'text-neutral-400 hover:text-white'
               }`}
+              title="Gradually adjusts puzzle difficulty based on your solving streak without altering your official rating"
             >
-              <span>{m.icon}</span>
-              <span>{m.label}</span>
+              🤖 Auto Adaptive
             </button>
-          );
-        })}
+            <button
+              type="button"
+              onClick={() => {
+                setTrainingMode('MANUAL');
+                if (difficultyTier === 'AUTO') setDifficultyTier('BEGINNER');
+                bump();
+              }}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+                trainingMode === 'MANUAL'
+                  ? 'bg-amber-500 text-black'
+                  : 'text-neutral-400 hover:text-white'
+              }`}
+              title="Manually lock a specific rating tier"
+            >
+              🎛️ Manual Level
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* ── Theme Grid (shown when mode === 'theme') ── */}
+      {/* ── Analytics Dashboard View ── */}
+      {practiceMode === 'analytics' && (
+        <PuzzleAnalyticsPanel
+          analytics={analytics}
+          loading={analyticsLoading}
+          currentStreak={streak}
+          bestStreak={bestStreak}
+          tacticalRating={studentRating}
+          ratingEarned={ratingEarned}
+          onRefresh={loadAnalytics}
+          onPracticeTheme={(themeId) => {
+            setSelectedTheme(themeId);
+            setPracticeMode('theme');
+            setCategoryIndex(0);
+            bump();
+          }}
+        />
+      )}
+
+      {/* ── Theme Grid + Combined Difficulty Filter (shown when mode === 'theme') ── */}
       {practiceMode === 'theme' && (
-        <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 space-y-3">
-          <p className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest">Choose a Tactical Theme:</p>
+        <div className="bg-[#0c0d10] border border-neutral-800 rounded-2xl p-4 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {THEME_GROUPS.map((grp) => (
+                <button
+                  key={grp.id}
+                  type="button"
+                  onClick={() => setActiveThemeGroup(grp.id)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition border ${
+                    activeThemeGroup === grp.id
+                      ? 'bg-amber-500 text-black border-amber-400'
+                      : 'bg-neutral-900 text-neutral-400 hover:text-white border-neutral-800'
+                  }`}
+                >
+                  {grp.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedTheme('ALL');
+                  setCategoryIndex(0);
+                  bump();
+                }}
+                className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition border ${
+                  selectedTheme === 'ALL'
+                    ? 'bg-white text-black border-white'
+                    : 'bg-neutral-900 text-neutral-300 hover:bg-neutral-800 border-neutral-800'
+                }`}
+              >
+                ⚡ All Themes
+              </button>
+            </div>
+
+            {/* Combined Difficulty Filter */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-neutral-400">Difficulty:</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setTrainingMode('AUTOMATIC');
+                  setDifficultyTier('AUTO');
+                  bump();
+                }}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                  trainingMode === 'AUTOMATIC' || difficultyTier === 'AUTO'
+                    ? 'bg-emerald-500 text-black border-emerald-400'
+                    : 'bg-neutral-900 text-neutral-400 border-neutral-800 hover:text-white'
+                }`}
+              >
+                Auto
+              </button>
+              {DIFFICULTY_LEVELS.map((lvl) => {
+                const active = trainingMode === 'MANUAL' && difficultyTier === lvl.id;
+                return (
+                  <button
+                    key={lvl.id}
+                    type="button"
+                    onClick={() => {
+                      setTrainingMode('MANUAL');
+                      setDifficultyTier(lvl.id);
+                      setCategoryIndex(0);
+                      bump();
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                      active
+                        ? 'bg-amber-500 text-black border-amber-400'
+                        : 'bg-neutral-900 text-neutral-400 border-neutral-800 hover:text-white'
+                    }`}
+                  >
+                    {lvl.label} ({lvl.rangeLabel})
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="flex flex-wrap gap-2">
-            {THEME_LIST.map((th) => {
+            {LICHESS_THEMES.filter((t) => t.group === activeThemeGroup).map((th) => {
               const active = selectedTheme === th.id;
               return (
                 <button
                   key={th.id}
                   type="button"
+                  title={th.description}
                   onClick={() => {
                     setSelectedTheme(th.id);
                     setCategoryIndex(0);
@@ -1061,8 +1225,8 @@ export default function StudentPuzzleTrainer() {
                   }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 border ${
                     active
-                      ? 'bg-blue-600 text-white border-blue-500 shadow-sm'
-                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border-slate-700'
+                      ? 'bg-emerald-500 text-black border-emerald-400 shadow-sm'
+                      : 'bg-neutral-900 text-neutral-300 hover:bg-neutral-800 border-neutral-800'
                   }`}
                 >
                   <span>{th.icon}</span>
@@ -1074,30 +1238,72 @@ export default function StudentPuzzleTrainer() {
         </div>
       )}
 
-      {/* ── Difficulty Tier Cards (shown when mode === 'rating') ── */}
+      {/* ── Difficulty Tier Cards + Optional Theme Filter (shown when mode === 'rating') ── */}
       {practiceMode === 'rating' && (
-        <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 space-y-3">
-          <p className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest">Choose Your Difficulty Level:</p>
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-            {DIFFICULTY_TIERS.map((tier) => {
-              const active = difficultyTier === tier.id;
+        <div className="bg-[#0c0d10] border border-neutral-800 rounded-2xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[10px] font-extrabold text-amber-400 uppercase tracking-widest">
+              Select Difficulty Band (Strict Rating Range):
+            </p>
+            <div className="flex items-center gap-2 bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-1.5">
+              <span className="text-[10px] text-neutral-400 font-bold uppercase">Theme Filter:</span>
+              <select
+                value={selectedTheme}
+                onChange={(e) => {
+                  setSelectedTheme(e.target.value);
+                  setCategoryIndex(0);
+                  bump();
+                }}
+                className="bg-transparent text-xs font-semibold text-amber-300 focus:outline-none cursor-pointer"
+              >
+                {THEME_LIST.map((th) => (
+                  <option key={th.id} value={th.id} className="bg-neutral-950 text-white">
+                    {th.icon} {th.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setTrainingMode('AUTOMATIC');
+                setDifficultyTier('AUTO');
+                setCategoryIndex(0);
+                bump();
+              }}
+              className={`p-3 rounded-xl text-center transition-all border flex flex-col items-center gap-1 ${
+                trainingMode === 'AUTOMATIC' || difficultyTier === 'AUTO'
+                  ? 'bg-emerald-500 text-black border-emerald-400 shadow-md'
+                  : 'bg-neutral-900 text-neutral-300 hover:bg-neutral-800 border-neutral-800'
+              }`}
+            >
+              <span className="text-xl">🎯</span>
+              <span className="text-[11px] font-extrabold leading-tight">Adaptive Auto</span>
+              <span className="text-[10px] opacity-80">Matches Your Skill</span>
+            </button>
+            {DIFFICULTY_LEVELS.map((tier) => {
+              const active = trainingMode === 'MANUAL' && difficultyTier === tier.id;
               return (
                 <button
                   key={tier.id}
                   type="button"
                   onClick={() => {
-                    setDifficultyTier(tier.id as any);
+                    setTrainingMode('MANUAL');
+                    setDifficultyTier(tier.id);
                     setCategoryIndex(0);
                     bump();
                   }}
                   className={`p-3 rounded-xl text-center transition-all border flex flex-col items-center gap-1 ${
                     active
-                      ? 'bg-emerald-600 text-white border-emerald-500 shadow-md'
-                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border-slate-700'
+                      ? 'bg-amber-500 text-black border-amber-400 shadow-md'
+                      : 'bg-neutral-900 text-neutral-300 hover:bg-neutral-800 border-neutral-800'
                   }`}
                 >
                   <span className="text-xl">{tier.icon}</span>
-                  <span className="text-[10px] font-extrabold leading-tight">{tier.label}</span>
+                  <span className="text-[11px] font-extrabold leading-tight">{tier.label}</span>
+                  <span className="text-[10px] font-mono opacity-80">{tier.rangeLabel}</span>
                 </button>
               );
             })}
@@ -1105,11 +1311,11 @@ export default function StudentPuzzleTrainer() {
         </div>
       )}
 
-      {/* ── Unlimited mode category + theme dropdown ── */}
+      {/* ── Random Puzzle mode category + theme + difficulty bar ── */}
       {practiceMode === 'unlimited' && (
-        <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-3 flex flex-wrap items-center gap-3">
+        <div className="bg-[#0c0d10] border border-neutral-800 rounded-2xl p-3 flex flex-wrap items-center gap-3">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Category:</span>
+            <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider">Category:</span>
             {(['TACTICS', 'CHECKMATE', 'CALCULATION', 'ENDGAME', 'MIXED'] as PuzzleCategory[]).map((cat) => (
               <button
                 key={cat}
@@ -1121,33 +1327,61 @@ export default function StudentPuzzleTrainer() {
                 }}
                 className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all border ${
                   selectedCategory === cat
-                    ? 'bg-blue-600 text-white border-blue-500'
-                    : 'bg-slate-800 text-slate-400 hover:text-white border-slate-700'
+                    ? 'bg-amber-500 text-black border-amber-400'
+                    : 'bg-neutral-900 text-neutral-400 hover:text-white border-neutral-800'
                 }`}
               >
                 {cat}
               </button>
             ))}
           </div>
-          <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1">
-            <span className="text-[10px] text-slate-400 font-bold uppercase">Theme:</span>
+          <div className="flex items-center gap-1.5 bg-neutral-950 border border-neutral-800 rounded-xl px-2.5 py-1">
+            <span className="text-[10px] text-neutral-400 font-bold uppercase">Theme:</span>
             <select
               value={selectedTheme}
               onChange={(e) => {
-                const t = e.target.value;
-                setSelectedTheme(t);
+                setSelectedTheme(e.target.value);
                 setCategoryIndex(0);
                 bump();
               }}
               className="bg-transparent text-xs font-semibold text-amber-300 focus:outline-none cursor-pointer"
             >
               {THEME_LIST.map((th) => (
-                <option key={th.id} value={th.id} className="bg-slate-900 text-white">{th.icon} {th.label}</option>
+                <option key={th.id} value={th.id} className="bg-neutral-950 text-white">{th.icon} {th.label}</option>
+              ))}
+            </select>
+          </div>
+          <div className="flex items-center gap-1.5 bg-neutral-950 border border-neutral-800 rounded-xl px-2.5 py-1">
+            <span className="text-[10px] text-neutral-400 font-bold uppercase">Level:</span>
+            <select
+              value={trainingMode === 'AUTOMATIC' ? 'AUTO' : difficultyTier}
+              onChange={(e) => {
+                const v = e.target.value as DifficultySelection;
+                if (v === 'AUTO') {
+                  setTrainingMode('AUTOMATIC');
+                  setDifficultyTier('AUTO');
+                } else {
+                  setTrainingMode('MANUAL');
+                  setDifficultyTier(v);
+                }
+                setCategoryIndex(0);
+                bump();
+              }}
+              className="bg-transparent text-xs font-semibold text-emerald-300 focus:outline-none cursor-pointer"
+            >
+              <option value="AUTO" className="bg-neutral-950 text-white">🎯 Auto Adaptive</option>
+              {DIFFICULTY_LEVELS.map((lvl) => (
+                <option key={lvl.id} value={lvl.id} className="bg-neutral-950 text-white">
+                  {lvl.icon} {lvl.label} ({lvl.rangeLabel})
+                </option>
               ))}
             </select>
           </div>
         </div>
       )}
+
+      {practiceMode !== 'analytics' && (
+      <>
 
       {/* Daily Tactical Quota Progress Banner */}
       <div className="bg-slate-900 border border-slate-800 p-3.5 rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-3 shadow-sm">
@@ -1219,11 +1453,12 @@ export default function StudentPuzzleTrainer() {
           <span className="text-2xl">🔥</span>
         </div>
 
-        <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl flex items-center justify-between">
+        <div className="bg-[#0c0d10] border border-neutral-800 p-4 rounded-2xl flex items-center justify-between">
           <div>
-            <p className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">Solved / Total</p>
-            <p className="text-xl font-extrabold font-mono text-blue-400 mt-0.5">
-              {puzzlesSolved} / {puzzlesAttempted}
+            <p className="text-[10px] text-neutral-400 font-bold uppercase tracking-wider">Solved / Accuracy</p>
+            <p className="text-xl font-extrabold font-mono text-emerald-400 mt-0.5">
+              {puzzlesSolved} / {puzzlesAttempted}{' '}
+              <span className="text-xs text-amber-400">({accuracyPct}%)</span>
             </p>
           </div>
           <span className="text-2xl">🎯</span>
@@ -1282,7 +1517,7 @@ export default function StudentPuzzleTrainer() {
               position={boardFen}
               onPieceDrop={handlePieceDrop}
               onSquareClick={handleSquareClick}
-              boardOrientation={currentPuzzle?.sideToMove === 'black' ? 'black' : 'white'}
+              boardOrientation={effectiveOrientation}
               customDarkSquareStyle={{ backgroundColor: '#b58863' }}
               customLightSquareStyle={{ backgroundColor: '#f0d9b5' }}
               customPieces={customChessPieces}
@@ -1294,6 +1529,30 @@ export default function StudentPuzzleTrainer() {
               animationDuration={250}
               arePiecesDraggable={!isSolved && !isFailed && !isReplayingSolution && !loading}
             />
+          </div>
+
+          {/* Board Utility Bar: Flip Board + Reset */}
+          <div className="w-full max-w-[500px] mt-3 flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setBoardFlipped((f) => !f)}
+              className="px-3 py-1.5 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-neutral-200 text-xs font-bold transition flex items-center gap-1.5"
+              title="Flip chessboard perspective"
+            >
+              <span>🔄</span>
+              <span>Flip Board ({effectiveOrientation === 'white' ? 'White Bottom' : 'Black Bottom'})</span>
+            </button>
+            {canAdvance && (
+              <button
+                type="button"
+                onClick={handleRetryCurrentPuzzle}
+                disabled={loading || isReplayingSolution}
+                className="px-3 py-1.5 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-amber-400 text-xs font-bold transition flex items-center gap-1.5"
+              >
+                <span>↺</span>
+                <span>Reset Puzzle</span>
+              </button>
+            )}
           </div>
 
           {/* Interactive Step-by-Step Solution Walkthrough Controls */}
@@ -1454,14 +1713,29 @@ export default function StudentPuzzleTrainer() {
               </p>
             </div>
 
-            {/* Themes */}
-            {currentPuzzle?.themes && currentPuzzle.themes.length > 0 && (
+            {/* Themes (revealed after completion) */}
+            {canAdvance && currentPuzzle?.themes && currentPuzzle.themes.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
-                {currentPuzzle.themes.slice(0, 4).map((th) => (
-                  <span key={th} className="px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 text-[10px] font-semibold">
-                    #{th}
+                {currentPuzzle.themes.slice(0, 6).map((th) => (
+                  <span key={th} className="px-2 py-0.5 rounded-md bg-neutral-900 border border-neutral-800 text-amber-300 text-[10px] font-semibold">
+                    #{getThemeLabel(th)}
                   </span>
                 ))}
+              </div>
+            )}
+
+            {/* Daily Puzzle Explanation / Next-Day Info */}
+            {practiceMode === 'daily' && canAdvance && (
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-neutral-200 space-y-1">
+                <p className="font-bold text-amber-300">
+                  {currentPuzzle?.explanation ? 'Solution Insight:' : 'Daily Challenge Status:'}
+                </p>
+                {currentPuzzle?.explanation && (
+                  <p className="text-neutral-300 leading-relaxed">{currentPuzzle.explanation}</p>
+                )}
+                <p className="text-[11px] text-neutral-400">
+                  Next official Daily Puzzle unlocks tomorrow at 00:00 IST.
+                </p>
               </div>
             )}
 
@@ -1537,7 +1811,7 @@ export default function StudentPuzzleTrainer() {
                 )}
               </div>
 
-              {!canAdvance && (
+              {!canAdvance ? (
                 <button
                   type="button"
                   onClick={() => setShowForfeitModal(true)}
@@ -1545,8 +1819,20 @@ export default function StudentPuzzleTrainer() {
                   className="px-3 py-2 bg-red-950/60 hover:bg-red-900/80 text-red-300 border border-red-800/60 rounded-xl text-xs font-bold transition flex items-center gap-1"
                 >
                   <span>🏳️</span>
-                  <span>Give Up</span>
+                  <span>Show Solution / Give Up</span>
                 </button>
+              ) : (
+                solutionFens.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={handleReplayAnimation}
+                    disabled={isReplayingSolution}
+                    className="px-3 py-2 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded-xl text-xs font-bold transition flex items-center gap-1"
+                  >
+                    <span>▶️</span>
+                    <span>Show Solution</span>
+                  </button>
+                )
               )}
             </div>
 
@@ -1599,6 +1885,8 @@ export default function StudentPuzzleTrainer() {
             </div>
           </div>
         </div>
+      )}
+      </>
       )}
     </div>
   );

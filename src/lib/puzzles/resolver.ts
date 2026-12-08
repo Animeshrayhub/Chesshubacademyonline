@@ -17,7 +17,8 @@ import { getPuzzleBank, getPuzzleBankEntryById, type DbHomeworkPuzzle } from './
 import { VERIFIED_CATEGORY_PUZZLES } from './fallbackPool';
 import { isValidFen, normalizeSolutionLine, sideToMove } from './moves';
 import { dayKey } from './rules';
-import { isR2Configured, getPuzzlesByTheme, getPuzzlesByRatingBand, getPuzzleById, getRatingBandKey } from '../r2/puzzles';
+import { isR2Configured, getPuzzlesByTheme, getPuzzlesByRatingBand, getPuzzlesByRatingRange, getPuzzleById, getRatingBandKey } from '../r2/puzzles';
+import { ratingInRange } from './config';
 import type { PuzzleData } from './types';
 
 export type PuzzleOrigin = 'ACADEMY' | 'LICHESS';
@@ -44,6 +45,8 @@ export interface PickArgs {
   /** An explicit motif such as `fork` ('ALL' / undefined means any). */
   theme?: string;
   targetRating?: number;
+  minRating?: number;
+  maxRating?: number;
   /** Puzzle ids the student must not be served (already solved, or just seen). */
   exclude: ReadonlySet<string>;
 }
@@ -56,8 +59,9 @@ export interface ResolverDeps {
   academy(filter: { theme?: string; minRating?: number; maxRating?: number; limit: number }): Promise<DbHomeworkPuzzle[]>;
   academyById(id: string): Promise<DbHomeworkPuzzle | null>;
   r2Configured(): boolean;
-  r2ByTheme(theme: string, opts: { targetRating?: number; count: number; excludeIds: string[] }): Promise<PuzzleData[]>;
+  r2ByTheme(theme: string, opts: { targetRating?: number; minRating?: number; maxRating?: number; count: number; excludeIds: string[] }): Promise<PuzzleData[]>;
   r2ByBand(bandKey: string, opts: { count: number; excludeIds: string[] }): Promise<PuzzleData[]>;
+  r2ByRange?(minRating: number, maxRating: number, opts: { count: number; excludeIds: string[] }): Promise<PuzzleData[]>;
   r2ById(id: string): Promise<PuzzleData | null>;
   lichessById(id: string): Promise<ResolvedPuzzle | null>;
   lichessDaily(): Promise<ResolvedPuzzle | null>;
@@ -197,6 +201,7 @@ export const defaultDeps: ResolverDeps = {
   r2Configured: () => !!isR2Configured(),
   r2ByTheme: (theme, opts) => getPuzzlesByTheme(theme, opts),
   r2ByBand: (bandKey, opts) => getPuzzlesByRatingBand(bandKey, opts),
+  r2ByRange: (minRating, maxRating, opts) => getPuzzlesByRatingRange(minRating, maxRating, opts),
   r2ById: (id) => getPuzzleById(id),
   async lichessById(id) {
     const data = await fetchLichessJson(`https://lichess.org/api/puzzle/${encodeURIComponent(id)}`);
@@ -225,6 +230,8 @@ export async function pickPuzzle(args: PickArgs, deps: ResolverDeps = defaultDep
   const category = (args.category || 'MIXED').toUpperCase();
   const theme = args.theme && args.theme !== 'ALL' ? args.theme : undefined;
   const target = args.targetRating;
+  const hasExplicitRange = args.minRating !== undefined && args.maxRating !== undefined;
+  const strictRange = hasExplicitRange ? { min: args.minRating!, max: args.maxRating! } : null;
   let skippedBecauseSeen = false;
 
   const seen = (id: string) => {
@@ -235,56 +242,80 @@ export async function pickPuzzle(args: PickArgs, deps: ResolverDeps = defaultDep
     return false;
   };
 
-  // 1. Academy bank — only when no specific motif was asked for (as before).
-  if (!theme) {
-    try {
-      const list = await deps.academy({
-        theme: category === 'MIXED' ? undefined : category,
-        minRating: target ? Math.max(400, target - 200) : undefined,
-        maxRating: target ? target + 200 : undefined,
-        limit: 60,
-      });
-      for (const p of list) {
-        if (seen(p.id)) continue;
-        const ok = fromAcademy(p);
-        if (ok) return { ok: true, puzzle: ok };
-      }
-    } catch (e) {
-      console.warn('[puzzles/resolver] Academy bank unavailable:', e);
+  const matchesStrict = (p: { rating: number; themes: string[] }) => {
+    if (strictRange && !ratingInRange(p.rating, strictRange)) return false;
+    if (theme) {
+      const want = norm(theme);
+      if (!p.themes.some((t) => norm(t) === want)) return false;
     }
+    return true;
+  };
+
+  // 1. Academy bank — check with strict rating range & theme if requested.
+  try {
+    const list = await deps.academy({
+      theme: theme || (category === 'MIXED' ? undefined : category),
+      minRating: strictRange ? strictRange.min : (target ? Math.max(400, target - 200) : undefined),
+      maxRating: strictRange ? strictRange.max : (target ? target + 200 : undefined),
+      limit: 60,
+    });
+    for (const p of list) {
+      if (seen(p.id)) continue;
+      const ok = fromAcademy(p);
+      if (ok && matchesStrict(ok)) return { ok: true, puzzle: ok };
+    }
+  } catch (e) {
+    console.warn('[puzzles/resolver] Academy bank unavailable:', e);
   }
 
-  // 2. Cloudflare R2 Lichess pool.
+  // 2. Cloudflare R2 Lichess pool (strict theme + rating range).
   if (deps.r2Configured()) {
     try {
       const wantTheme = theme || CATEGORY_THEME[category];
       const excludeIds = Array.from(args.exclude);
-      const list =
-        wantTheme && wantTheme !== 'ALL'
-          ? await deps.r2ByTheme(wantTheme, { targetRating: target, count: 20, excludeIds })
-          : await deps.r2ByBand(target ? getRatingBandKey(target) : 'band_1200_1399', { count: 20, excludeIds });
-      // The R2 helper quietly falls back to repeats when its whole shard is excluded — filter again.
+      let list: PuzzleData[] = [];
+
+      if (wantTheme && wantTheme !== 'ALL') {
+        list = await deps.r2ByTheme(wantTheme, {
+          targetRating: target,
+          minRating: strictRange?.min,
+          maxRating: strictRange?.max,
+          count: 20,
+          excludeIds,
+        });
+      } else if (strictRange && deps.r2ByRange) {
+        list = await deps.r2ByRange(strictRange.min, strictRange.max, { count: 20, excludeIds });
+      } else {
+        list = await deps.r2ByBand(target ? getRatingBandKey(target) : 'band_1200_1399', { count: 20, excludeIds });
+      }
+
       for (const p of list) {
         if (seen(p.id)) continue;
         const ok = fromR2(p);
-        if (ok) return { ok: true, puzzle: ok };
+        if (ok && matchesStrict(ok)) return { ok: true, puzzle: ok };
       }
     } catch (e) {
       console.warn('[puzzles/resolver] R2 pool unavailable:', e);
     }
   }
 
-  // 3. The hard-coded fallback list. With a specific motif, only puzzles that carry it.
+  // 3. The hard-coded fallback list. Strictly enforce both theme and rating range if provided.
   let pool = deps.fallback[category] || deps.fallback.MIXED || [];
   if (theme) {
     const want = norm(theme);
-    pool = (deps.fallback.MIXED || []).filter((p) => p.themes.some((t) => norm(t) === want));
+    const allFallback = Object.values(deps.fallback).flat();
+    const dedup = new Map<string, (typeof allFallback)[number]>();
+    for (const p of allFallback) dedup.set(p.id, p);
+    pool = Array.from(dedup.values()).filter((p) => p.themes.some((t) => norm(t) === want));
+  }
+  if (strictRange) {
+    pool = pool.filter((p) => ratingInRange(p.rating, strictRange));
   }
   const sorted = target ? [...pool].sort((a, b) => Math.abs(a.rating - target) - Math.abs(b.rating - target)) : pool;
   for (const p of sorted) {
     if (seen(p.id)) continue;
     const ok = fromFallback(p);
-    if (ok) return { ok: true, puzzle: ok };
+    if (ok && matchesStrict(ok)) return { ok: true, puzzle: ok };
   }
 
   return { ok: false, reason: skippedBecauseSeen ? 'exhausted' : 'none' };
@@ -331,22 +362,43 @@ export async function loadPuzzleById(id: string, deps: ResolverDeps = defaultDep
 
 // ─── Daily puzzle ────────────────────────────────────────────────────────────
 
+let resolvedDailyCache: { day: string; puzzle: ResolvedPuzzle; isFallback: boolean; cachedAt: number } | null = null;
+
 /** Today's daily puzzle: the live Lichess one, or a fixed pick for the day when Lichess is down. */
 export async function resolveDailyPuzzle(
   when: Date | string | number = Date.now(),
   deps: ResolverDeps = defaultDeps
 ): Promise<ResolvedPuzzle | null> {
+  const day = dayKey(when);
+
+  // Only use in-memory cache with defaultDeps so unit tests injecting custom deps stay isolated
+  if (deps === defaultDeps && resolvedDailyCache && resolvedDailyCache.day === day) {
+    if (!resolvedDailyCache.isFallback || Date.now() - resolvedDailyCache.cachedAt < 5 * 60 * 1000) {
+      return resolvedDailyCache.puzzle;
+    }
+  }
+
   try {
     const live = await deps.lichessDaily();
-    if (live) return live;
+    if (live) {
+      if (deps === defaultDeps) {
+        resolvedDailyCache = { day, puzzle: live, isFallback: false, cachedAt: Date.now() };
+      }
+      return live;
+    }
   } catch {}
 
-  const day = dayKey(when);
   const dayNum = parseInt(day.replace(/\D/g, ''), 10) || 1;
   const pool = deps.fallback.TACTICS || [];
   for (let i = 0; i < pool.length; i++) {
     const ok = fromFallback(pool[(dayNum + i) % pool.length]);
-    if (ok) return { ...ok, category: 'DAILY_PUZZLE' };
+    if (ok) {
+      const fb = { ...ok, category: 'DAILY_PUZZLE' };
+      if (deps === defaultDeps) {
+        resolvedDailyCache = { day, puzzle: fb, isFallback: true, cachedAt: Date.now() };
+      }
+      return fb;
+    }
   }
   return null;
 }
