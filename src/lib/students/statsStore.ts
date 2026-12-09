@@ -35,6 +35,20 @@ export interface UpdateOptions {
 const sleep = (ms: number) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
 
 /**
+ * Make an UPDATE of `notes` conditional on "nobody saved since I read revision `rev`". A short
+ * `LIKE` is used instead of sending the whole (large) text back as an equality filter.
+ */
+export function guardOnRev<Q extends { like: Function; is: Function; not: Function }>(
+  query: Q,
+  rev: number,
+  currentNotes: string | null | undefined
+): Q {
+  if (rev > 0) return query.like('notes', `*"rev":${rev},*`);
+  if (currentNotes == null) return query.is('notes', null);
+  return query.not('notes', 'like', '*"rev":*');
+}
+
+/**
  * Apply `mutate` to the student's current stats and save, retrying if someone else saved first.
  * `mutate` may run more than once, so it must work only from the stats it is given.
  */
@@ -69,14 +83,11 @@ export async function updateStudentStats<T>(
 
     const newNotes = serializeStudentStats(row.notes ?? null, stats);
 
-    let q = admin.from('student_profiles').update({ notes: newNotes }).eq('id', studentProfileId);
-    if (rev > 0) {
-      q = q.like('notes', `*"rev":${rev},*`);
-    } else if (row.notes == null) {
-      q = q.is('notes', null);
-    } else {
-      q = q.not('notes', 'like', '*"rev":*');
-    }
+    const q = guardOnRev(
+      admin.from('student_profiles').update({ notes: newNotes }).eq('id', studentProfileId),
+      rev,
+      row.notes
+    );
 
     const { data: updated, error: writeErr } = await q.select('id');
     if (writeErr) return { ok: false, reason: 'db_error', message: writeErr.message || 'Could not save the student stats.' };

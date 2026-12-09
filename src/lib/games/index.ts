@@ -1,5 +1,6 @@
 import { Chess } from 'chess.js';
 import { createSupabaseAdmin } from '../supabase/admin';
+import { splitStudentNotes, joinStudentNotes, bumpStatsRev } from '../students/notesCodec';
 import {
   BaseError,
   DatabaseError,
@@ -136,10 +137,11 @@ function parseGamesFromNotes(notesText: string | null | undefined): SavedGame[] 
 }
 
 function serializeGamesToNotes(notesText: string | null | undefined, games: SavedGame[]): string {
-  const cleanNotes = (notesText || '').replace(/__SAVED_GAMES__=[\s\S]*?__END_SAVED_GAMES__/, '').trim();
-  const jsonStr = JSON.stringify(games);
-  const block = `__SAVED_GAMES__=${jsonStr}__END_SAVED_GAMES__`;
-  return cleanNotes ? `${cleanNotes}\n\n${block}` : block;
+  // The games block goes BEFORE the stats block. Appending it at the very end (as this used to)
+  // left text after the stats JSON, so the stats could no longer be parsed and reset to defaults.
+  const { profile, statsJson } = splitStudentNotes(notesText);
+  const block = `__SAVED_GAMES__=${JSON.stringify(games)}__END_SAVED_GAMES__`;
+  return joinStudentNotes({ profile, games: block, statsJson: statsJson == null ? null : bumpStatsRev(statsJson) });
 }
 
 /**

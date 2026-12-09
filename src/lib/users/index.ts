@@ -1,5 +1,6 @@
 import { createSupabaseAdmin } from '../supabase/admin';
 import { assertAdmin } from '../permissions';
+import { saveIncomingProfileNotes } from '../students/profileNotesStore';
 import {
   CreateCoachSchema,
   CreateStudentSchema,
@@ -891,7 +892,8 @@ export async function updateUser(
       if (data.parentName !== undefined) studentUpdates.parent_name = data.parentName;
       if (data.phone !== undefined) studentUpdates.parent_whatsapp = data.phone;
       if (data.parentWhatsapp !== undefined) studentUpdates.parent_whatsapp = data.parentWhatsapp;
-      if (data.notes !== undefined) studentUpdates.notes = data.notes;
+      // `notes` is merged separately below: the form only knows the profile part, and replacing the
+      // whole column would wipe the student's XP / rating / streak stats stored in it.
 
       // Upsert student profile
       const { error: profileErr } = await admin
@@ -900,6 +902,13 @@ export async function updateUser(
 
       if (profileErr) {
         return { success: false, error: new DatabaseError('Failed to update student profile', profileErr) };
+      }
+
+      if (data.notes !== undefined) {
+        const merged = await saveIncomingProfileNotes(admin, userId, data.notes);
+        if (!merged.ok) {
+          return { success: false, error: new DatabaseError('Failed to update student notes', merged) };
+        }
       }
     }
 

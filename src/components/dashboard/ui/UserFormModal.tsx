@@ -6,6 +6,7 @@ import Select from '@/components/ui/Select';
 import Textarea from '@/components/ui/Textarea';
 import Button from '@/components/ui/Button';
 import DashboardIcon from '@/components/dashboard/ui/DashboardIcon';
+import { parseProfileNotes } from '@/lib/students/notesCodec';
 
 const LANGUAGE_OPTIONS = [
   { value: 'English', label: 'English' },
@@ -101,17 +102,14 @@ export default function UserFormModal({
         let studentLichessUsername = '';
 
         if (initialData.profile?.notes) {
-          try {
-            const parsed = JSON.parse(initialData.profile.notes);
-            notesText = parsed.text || '';
-            studentFideRating = parsed.fideRating ? String(parsed.fideRating) : '';
-            studentCountry = parsed.country || '';
-            emergencyContactVal = parsed.emergencyContact || '';
-            studentPhone = parsed.phone || '';
-            studentLichessUsername = parsed.lichessUsername || '';
-          } catch (e) {
-            notesText = initialData.profile.notes;
-          }
+          // Read through the codec: the notes column also holds stats after the JSON (see notesCodec).
+          const parsed = parseProfileNotes(initialData.profile.notes);
+          notesText = parsed.text || '';
+          studentFideRating = parsed.fideRating ? String(parsed.fideRating) : '';
+          studentCountry = (parsed.country as string) || '';
+          emergencyContactVal = (parsed.emergencyContact as string) || '';
+          studentPhone = (parsed.phone as string) || '';
+          studentLichessUsername = (parsed.lichessUsername as string) || '';
         }
 
         let bioText = initialData.profile?.bio || '';

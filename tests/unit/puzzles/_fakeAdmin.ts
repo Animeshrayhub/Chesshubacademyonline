@@ -64,6 +64,7 @@ class Query implements PromiseLike<any> {
   private count_ = false;
   private order_: { col: string; asc: boolean } | null = null;
   private limit_: number | null = null;
+  private conflictCol?: string;
 
   constructor(private db: FakeAdmin, private table: string) {}
 
@@ -74,7 +75,7 @@ class Query implements PromiseLike<any> {
     return this;
   }
   insert(p: any) { this.op = 'insert'; this.payload = p; return this; }
-  upsert(p: any, _o?: any) { this.op = 'upsert'; this.payload = p; return this; }
+  upsert(p: any, o?: { onConflict?: string }) { this.op = 'upsert'; this.payload = p; this.conflictCol = o?.onConflict; return this; }
   update(p: any) { this.op = 'update'; this.payload = p; return this; }
   delete() { this.op = 'delete'; return this; }
   eq(col: string, val: any) { this.filters.push((r) => r[col] === val); return this; }
@@ -137,6 +138,17 @@ class Query implements PromiseLike<any> {
       const incoming = Array.isArray(this.payload) ? this.payload : [this.payload];
       const inserted: Row[] = [];
       for (const p of incoming) {
+        // PostgREST upsert with a plain-column `onConflict`: an existing row with the same value is
+        // updated in place (only the sent columns change), not duplicated.
+        const col = this.op === 'upsert' && this.conflictCol && /^\w+$/.test(this.conflictCol) ? this.conflictCol : null;
+        const existing = col && p[col] != null ? rows.find((r) => r[col] === p[col]) : undefined;
+        if (existing) {
+          const err = this.db.checks[this.table]?.({ ...existing, ...p }, rows.filter((x) => x !== existing));
+          if (err) return { data: null, error: err };
+          Object.assign(existing, p);
+          inserted.push({ ...existing });
+          continue;
+        }
         const row = { id: p.id ?? uid(), created_at: new Date().toISOString(), ...p };
         const err = this.db.checks[this.table]?.(row, rows);
         if (err) return { data: null, error: err };

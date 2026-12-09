@@ -1,6 +1,8 @@
 import { createSupabaseAdmin } from '../supabase/admin';
 import { assertAdmin } from '../permissions';
 import { deductStudentSessionForAttendance } from '../payment/entitlements';
+import { updateProfileNotes } from '../students/profileNotesStore';
+import { parseProfileNotes } from '../students/notesCodec';
 import {
   BaseError,
   DatabaseError,
@@ -630,7 +632,9 @@ export async function getCoachCohort(): Promise<Result<any[]>> {
           email: u.email || '',
           age: sp?.age ?? 16,
           level: sp?.level ?? 'BEGINNER',
-          notes: sp?.notes ?? '',
+          // The readable note only. The raw column also holds the student's stats and profile JSON;
+          // showing (and re-saving) that as "the note" is what used to bury the stats in the text.
+          notes: parseProfileNotes(sp?.notes).text,
         });
       }
     }
@@ -825,49 +829,23 @@ export async function saveStudentNoteAction(
       }
     }
 
-    // Fetch existing profile notes to safely merge updates without erasing Lichess integration data
-    const { data: profile, error: fetchErr } = await admin
-      .from('student_profiles')
-      .select('notes')
-      .eq('id', studentProfileId)
-      .maybeSingle();
+    // Change ONLY the coach's note. The Lichess link, FIDE rating, saved games and — above all — the
+    // student's XP / rating / streak stats live in the same column and must come through untouched.
+    // (This used to read the whole column as JSON, fail, and write the stats back as plain text.)
+    const saved = await updateProfileNotes(
+      admin,
+      { column: 'id', value: studentProfileId },
+      (current) => ({ fideRating: null, country: '', emergencyContact: '', lichess: null, ...current, text: notes })
+    );
 
-    if (fetchErr) {
-      return { success: false, error: new DatabaseError('Failed to fetch existing student profile', fetchErr) };
-    }
-
-    let notesObj: any = {
-      text: notes,
-      fideRating: null,
-      country: '',
-      emergencyContact: '',
-      lichess: null,
-    };
-
-    if (profile?.notes) {
-      try {
-        const parsed = JSON.parse(profile.notes);
-        if (typeof parsed === 'object' && parsed !== null) {
-          notesObj = { ...parsed, text: notes };
-        } else {
-          notesObj.text = profile.notes;
-        }
-      } catch (e) {
-        // Fallback if existing notes is plain text
-        notesObj.text = profile.notes;
-      }
-    }
-
-    const { error } = await admin
-      .from('student_profiles')
-      .update({ 
-        notes: JSON.stringify(notesObj), 
-        updated_at: new Date().toISOString() 
-      })
-      .eq('id', studentProfileId);
-
-    if (error) {
-      return { success: false, error: new DatabaseError('Failed to save student note', error) };
+    if (!saved.ok) {
+      return {
+        success: false,
+        error:
+          saved.reason === 'not_found'
+            ? new NotFoundError('Student profile not found')
+            : new DatabaseError('Failed to save student note', saved.message),
+      };
     }
 
     return { success: true, data: { studentProfileId } };

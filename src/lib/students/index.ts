@@ -12,6 +12,8 @@ import { DB_TO_APP_TRACK } from '../homework';
 import { getStudentPuzzleStats } from '../puzzles/results';
 import { calculateAndProtectStreak } from '../puzzles/properties';
 import { parseStudentStats } from './stats';
+import { parseProfileNotes } from './notesCodec';
+import { updateProfileNotes, saveIncomingProfileNotes } from './profileNotesStore';
 
 // ─── Internal Helper: Resolve profile ID from user ID ────────────────────────
 
@@ -317,7 +319,8 @@ export async function updateStudentProfile(
 
     if (data.age !== undefined) updates.age = Number(data.age) || 10;
     if (data.level !== undefined) updates.level = data.level;
-    if (data.notes !== undefined) updates.notes = data.notes;
+    // `notes` is NOT written here: the browser only knows the profile part (and may hold an old copy),
+    // so it is merged into the stored notes below, keeping the student's stats and saved games.
 
     if (data.parent_name !== undefined) {
       updates.parent_name = data.parent_name;
@@ -339,6 +342,14 @@ export async function updateStudentProfile(
 
     if (error || !updated) {
       return { success: false, error: new DatabaseError(error?.message || 'Failed to update student profile', error) };
+    }
+
+    if (data.notes !== undefined) {
+      const merged = await saveIncomingProfileNotes(admin, studentId, data.notes);
+      if (!merged.ok) {
+        return { success: false, error: new DatabaseError(merged.message || 'Failed to update student notes', merged) };
+      }
+      return { success: true, data: { ...updated, notes: merged.notes } };
     }
 
     return { success: true, data: updated };
@@ -561,15 +572,8 @@ export async function getStudentDashboardStats(): Promise<Result<{
     const realXp = dbStats.xp;
 
     // Extract Lichess JSON if available
-    let lichess = null;
-    if (studentProfile.notes) {
-      try {
-        const parsed = JSON.parse(studentProfile.notes);
-        if (parsed.lichess) {
-          lichess = parsed.lichess;
-        }
-      } catch (e) {}
-    }
+    // (read through the codec: the stats block after the JSON used to make this parse fail)
+    const lichess = (parseProfileNotes(studentProfile.notes).lichess as any) || null;
 
     const studentProfileId = studentProfile.id;
     const todayStr = new Date().toISOString().split('T')[0];
@@ -1315,55 +1319,27 @@ export async function updateMyStudentProfile(data: {
       }
     }
 
-    // 2. Fetch existing profile notes to preserve/update serialized parameters
-    const { data: existingProfile } = await admin
-      .from('student_profiles')
-      .select('notes, parent_whatsapp')
-      .eq('user_id', studentUser.id)
-      .maybeSingle();
-
-    let existingNotesText = '';
-    let fideRatingVal = null;
-    let countryVal = null;
-    let emergencyContactVal = null;
-    let lichessUsernameVal = null;
-
-    if (existingProfile?.notes) {
-      try {
-        const parsed = JSON.parse(existingProfile.notes);
-        existingNotesText = parsed.text || '';
-        fideRatingVal = parsed.fideRating || null;
-        countryVal = parsed.country || null;
-        emergencyContactVal = parsed.emergencyContact || null;
-        lichessUsernameVal = parsed.lichessUsername || null;
-      } catch (e) {
-        existingNotesText = existingProfile.notes;
-      }
-    }
-
-    // Update student_profiles parent_whatsapp and notes
-    const studentUpdates: any = { updated_at: new Date().toISOString() };
+    // 2. Update the phone. Only when the student actually changed it: the profile notes are not
+    //    touched otherwise (they also hold the student's XP / rating / streak stats).
     if (data.phone !== undefined) {
-      studentUpdates.parent_whatsapp = data.phone;
-    }
+      const { error: spError } = await admin
+        .from('student_profiles')
+        .update({ parent_whatsapp: data.phone, updated_at: new Date().toISOString() })
+        .eq('user_id', studentUser.id);
 
-    // Re-serialize student notes preserving other parameters but updating phone if we track it there
-    studentUpdates.notes = JSON.stringify({
-      text: existingNotesText,
-      fideRating: fideRatingVal,
-      country: countryVal,
-      emergencyContact: emergencyContactVal,
-      lichessUsername: lichessUsernameVal,
-      phone: data.phone !== undefined ? data.phone : undefined,
-    });
+      if (spError) {
+        return { success: false, error: new DatabaseError('Failed to update student profile info', spError) };
+      }
 
-    const { error: spError } = await admin
-      .from('student_profiles')
-      .update(studentUpdates)
-      .eq('user_id', studentUser.id);
-
-    if (spError) {
-      return { success: false, error: new DatabaseError('Failed to update student profile info', spError) };
+      // Mirror the phone into the profile notes, keeping everything else in them exactly as it is.
+      const mirrored = await updateProfileNotes(
+        admin,
+        { column: 'user_id', value: studentUser.id },
+        (current) => ({ ...current, phone: data.phone })
+      );
+      if (!mirrored.ok && mirrored.reason !== 'not_found') {
+        return { success: false, error: new DatabaseError('Failed to update student profile info', mirrored.message) };
+      }
     }
 
     // 3. Update Auth user metadata

@@ -1,3 +1,5 @@
+import { splitStudentNotes, joinStudentNotes } from './notesCodec';
+
 export interface StudentStats {
   xp: number;
   shields: number;
@@ -99,11 +101,11 @@ export function parseStudentStats(notes: string | null): StudentStats {
   };
   if (!notes) return defaultStats;
 
-  const parts = notes.split('=== CHESSHUB_STATS ===');
-  if (parts.length < 2) return defaultStats;
+  const { statsJson } = splitStudentNotes(notes);
+  if (statsJson == null) return defaultStats;
 
   try {
-    const parsed = JSON.parse(parts[1].trim());
+    const parsed = JSON.parse(statsJson);
     return {
       xp: typeof parsed.xp === 'number' ? parsed.xp : 0,
       shields: typeof parsed.shields === 'number' ? parsed.shields : 0,
@@ -151,11 +153,12 @@ export function parseStudentStats(notes: string | null): StudentStats {
 }
 
 export function serializeStudentStats(notes: string | null, stats: StudentStats): string {
-  const baseNotes = notes ? notes.split('=== CHESSHUB_STATS ===')[0].trim() : '';
+  // Keep the profile and any saved games exactly as they are; only the stats block is replaced.
+  const { profile, games } = splitStudentNotes(notes);
   // Every serialisation is a new revision. `rev` is written FIRST so a writer can compare-and-swap
   // on the text `"rev":N,` (see statsStore) — any writer that goes through here is therefore seen.
   const { rev, ...rest } = stats;
   const jsonStr = JSON.stringify({ rev: (rev || 0) + 1, ...rest });
-  return baseNotes ? `${baseNotes}\n\n=== CHESSHUB_STATS ===\n${jsonStr}` : `=== CHESSHUB_STATS ===\n${jsonStr}`;
+  return joinStudentNotes({ profile, games, statsJson: jsonStr });
 }
 

@@ -8,6 +8,7 @@ import Select from '@/components/ui/Select';
 import Textarea from '@/components/ui/Textarea';
 import Button from '@/components/ui/Button';
 
+import { parseProfileNotes } from '@/lib/students/notesCodec';
 import { updateStudentProfileAction, transferStudentAction } from '@/actions/students';
 import { removeCoachAssignmentAction } from '@/actions/coaches';
 import { syncStudentLichessAction } from '@/actions/lichess';
@@ -34,24 +35,16 @@ export default function StudentProfileDetail({ student, coaches, enrollments, co
 
   // Extract JSON configuration from student notes
   const getNotesData = () => {
-    try {
-      const parsed = JSON.parse(student.profile?.notes || '');
-      return {
-        text: parsed.text || '',
-        fideRating: parsed.fideRating ? String(parsed.fideRating) : '',
-        country: parsed.country || '',
-        emergencyContact: parsed.emergencyContact || '',
-        lichess: parsed.lichess || null,
-      };
-    } catch (e) {
-      return {
-        text: student.profile?.notes || '',
-        fideRating: '',
-        country: '',
-        emergencyContact: '',
-        lichess: null,
-      };
-    }
+    // Read through the codec: the notes column also holds the student's stats after the JSON, and a
+    // plain JSON.parse of the whole thing fails — which used to put the raw stats text in this box.
+    const parsed = parseProfileNotes(student.profile?.notes);
+    return {
+      text: parsed.text || '',
+      fideRating: parsed.fideRating ? String(parsed.fideRating) : '',
+      country: (parsed.country as string) || '',
+      emergencyContact: (parsed.emergencyContact as string) || '',
+      lichess: (parsed.lichess as any) || null,
+    };
   };
 
   const notesData = getNotesData();
