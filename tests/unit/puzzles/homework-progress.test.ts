@@ -89,3 +89,129 @@ describe('homework puzzles: the server tracks how far the student really got', (
     expect(r.success).toBe(false);
   });
 });
+
+// ─── The coach's line is proven, and promotion is the student's choice ───────
+
+import { Chess } from 'chess.js';
+import { createPuzzle, updatePuzzle } from '@/lib/homework/puzzles';
+
+const sanOf = (fen: string, uci: string[]): string[] => {
+  const g = new Chess(fen);
+  return uci.map((u) => g.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] } as any).san);
+};
+const seedPuzzle = (fen: string, solution: unknown) =>
+  db.seed('homework_puzzles', [{ id: 'hp1', fen, solution, title: 'Test puzzle' }]);
+
+describe('homework puzzles: a solution written in SAN or with an illegal move', () => {
+  it('a line typed as SAN ("Bxf7+", "Kxf7"…) is solvable with the UCI the board sends', async () => {
+    seedPuzzle(COMBO_FEN, sanOf(COMBO_FEN, LINE));
+    const r1: any = await move('c4f7', 0);
+    expect(r1.data).toMatchObject({ correct: true, isComplete: false, replyMove: 'e8f7' }); // reply is plain UCI
+    const r2: any = await move('f3e5', 2);
+    expect(r2.data).toMatchObject({ correct: true, replyMove: 'c6e5' });
+    const r3: any = await move('d1h5', 4);
+    expect(r3.data).toMatchObject({ correct: true, isComplete: true });
+  });
+
+  it('a line with a move that cannot be played is refused up front and costs the student nothing', async () => {
+    seedPuzzle(COMBO_FEN, ['c4f7', 'e8f7', 'f3e5', 'c6e5', 'd1d8']); // last move is not legal
+    const r: any = await move('c4f7', 0);
+    expect(r.success).toBe(false);
+    expect(r.error.message).toMatch(/No attempt was used/);
+    expect(attempt()?.attempts_used ?? 0).toBe(0);
+  });
+
+  it('a puzzle with no solution at all says so, instead of marking every move wrong', async () => {
+    seedPuzzle(COMBO_FEN, []);
+    const r: any = await move('c4f7', 0);
+    expect(r.success).toBe(false);
+    expect(attempt()?.attempts_used ?? 0).toBe(0);
+  });
+});
+
+describe('homework puzzles: the student picks the promotion piece', () => {
+  const PROMO = '8/4P1k1/8/8/8/8/8/6K1 w - - 0 1';
+  beforeEach(() => seedPuzzle(PROMO, ['e7e8n']));
+
+  it('no piece named: asked again, nothing counted', async () => {
+    const r: any = await move('e7e8', 0);
+    expect(r.success).toBe(true);
+    expect(r.data).toMatchObject({ correct: false, needsPromotion: true, isComplete: false });
+    expect(attempt().attempts_used).toBe(0);
+  });
+
+  it('a queen is wrong when the line needs a knight, and the knight solves it', async () => {
+    const q: any = await move('e7e8q', 0);
+    expect(q.data).toMatchObject({ correct: false });
+    expect(attempt().attempts_used).toBe(1);
+    const n: any = await move('e7e8n', 0);
+    expect(n.data).toMatchObject({ correct: true, isComplete: true });
+  });
+});
+
+describe('homework puzzles: Bxc3 and bxc3 are different moves', () => {
+  const FEN = '4k3/8/8/8/8/2n5/1P1B4/4K3 w - - 0 1';
+  it('a bishop-capture line is not solved by the pawn capture', async () => {
+    seedPuzzle(FEN, ['Bxc3']);
+    const wrong: any = await move('b2c3', 0);
+    expect(wrong.data.correct).toBe(false);
+    const right: any = await move('d2c3', 0);
+    expect(right.data).toMatchObject({ correct: true, isComplete: true });
+  });
+});
+
+describe('homework puzzles: a coach cannot save a line that cannot be played', () => {
+  const body = { title: 'T', fen: COMBO_FEN, theme: 'tactics', difficulty: 'intermediate' } as any;
+  beforeEach(() => db.seed('homework_puzzles', [])); // start these with an empty library
+
+  it('refuses an illegal line and says which move', async () => {
+    const r: any = await createPuzzle({ ...body, solution: ['c4f7', 'e8f7', 'a1a8'] });
+    expect(r.success).toBe(false);
+    expect(r.error.message).toMatch(/Ply 3/);
+    expect(db.rows('homework_puzzles')).toHaveLength(0);
+  });
+
+  it('saves a SAN line as plain UCI', async () => {
+    const r: any = await createPuzzle({ ...body, solution: ['Bxf7+', 'Kxf7'] });
+    expect(r.success).toBe(true);
+    expect(db.rows('homework_puzzles')[0].solution).toEqual(['c4f7', 'e8f7']);
+  });
+
+  it('re-checks the line when the position or the solution is edited, but not for a rename', async () => {
+    seedPuzzle(COMBO_FEN, ['c4f7', 'e8f7']);
+    const bad: any = await updatePuzzle('hp1', { solution: ['c4f7', 'e8f7', 'a1a8'] });
+    expect(bad.success).toBe(false);
+    const rename: any = await updatePuzzle('hp1', { title: 'New title' });
+    expect(rename.success).toBe(true);
+    const moved: any = await updatePuzzle('hp1', { fen: START_FEN }); // the old line is not legal from the start position
+    expect(moved.success).toBe(false);
+    const ok: any = await updatePuzzle('hp1', { solution: ['Bxf7+'] });
+    expect(ok.success).toBe(true);
+    expect(db.rows('homework_puzzles')[0].solution).toEqual(['c4f7']);
+  });
+});
+
+const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+
+// ─── The read-only audit used to find puzzles that are already broken ────────
+
+import { auditHomeworkSolutions } from '@/lib/homework/solutionAudit';
+
+describe('finding homework puzzles that cannot be solved', () => {
+  it('separates solvable, solvable-but-not-plain-UCI, and broken ones — and names the bad move', () => {
+    const r = auditHomeworkSolutions([
+      { id: 'good', title: 'Good', fen: COMBO_FEN, solution: LINE },
+      { id: 'san', title: 'Written in SAN', fen: COMBO_FEN, solution: ['Bxf7+', 'Kxf7'] },
+      { id: 'bad', title: 'Illegal last move', fen: COMBO_FEN, solution: ['c4f7', 'e8f7', 'a1a8'] },
+      { id: 'empty', title: null, fen: COMBO_FEN, solution: [] },
+      { id: 'text', title: 'Not a list', fen: COMBO_FEN, solution: 'c4f7' },
+    ]);
+    expect(r).toMatchObject({ checked: 5, ok: 2, notPlainUci: 1 });
+    expect(r.broken.map((b) => b.id)).toEqual(['bad', 'empty', 'text']);
+    expect(r.broken[0].reason).toMatch(/Ply 3/);
+    expect(r.broken[1].title).toBe('(untitled)');
+  });
+  it('treats an empty list of puzzles as fine', () => {
+    expect(auditHomeworkSolutions([])).toEqual({ checked: 0, ok: 0, notPlainUci: 0, broken: [] });
+  });
+});

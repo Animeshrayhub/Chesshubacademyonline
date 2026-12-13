@@ -20,7 +20,9 @@
     "test:unit": "vitest run",
     "test:classroom": "node tests/harness/classroom/run-all.mjs",
     "test:puzzles:browser": "node tests/harness/puzzles/run-all.mjs",
-    "test:security": "node tests/security/run-auth-integration.mjs"
+    "test:security": "node tests/security/run-auth-integration.mjs",
+    "test:puzzles:replay": "vite-node --config vitest.config.ts tests/harness/puzzles/replay.ts",
+    "check:homework-puzzles": "vite-node --config vitest.config.ts scripts/find_broken_homework_puzzles.ts"
   },
   "keywords": [],
   "author": "",

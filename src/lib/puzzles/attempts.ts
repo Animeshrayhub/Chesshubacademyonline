@@ -17,7 +17,7 @@ import { randomUUID } from 'crypto';
 import { Chess } from 'chess.js';
 import type { ActiveAttemptState, StudentStats } from '../students/stats';
 import { NO_CHANGE, readStudentStats, updateStudentStats } from '../students/statsStore';
-import { deliversCheckmate, findMatchingLegalMove, sideToMove } from './moves';
+import { deliversCheckmate, findMatchingLegalMove, isBarePromotion, sideToMove } from './moves';
 import { MAX_CHANCES, attemptAccuracy, dayKey, normalizeQueue } from './rules';
 import { applyAttemptOutcome, publicPuzzleStats, type Classification, type OutcomeView, type PublicPuzzleStats } from './outcome';
 import {
@@ -351,23 +351,19 @@ export async function resumeAttempt(
 
 type Verdict =
   | { kind: 'illegal' }
+  /** A pawn reached the last rank and no piece was named. Not a move yet: nothing is counted. */
+  | { kind: 'promotion_needed' }
   | { kind: 'wrong'; san: string; move: MoveOut; chancesLeft: number; finished?: 'failed' }
   | { kind: 'correct'; san: string; move: MoveOut; reply: MoveOut | null; finished?: 'solved' };
 
 function evaluateMove(a: ActiveAttemptState, raw: string): Verdict {
   const g = positionAt(a);
-  let test = String(raw ?? '').trim();
+  const test = String(raw ?? '').trim();
   if (!test || test.length > 12) return { kind: 'illegal' };
 
-  // A pawn reaching the last rank with the promotion piece left out.
-  if (/^[a-h][1-8][a-h][1-8]$/i.test(test)) {
-    const piece = g.get(test.substring(0, 2).toLowerCase() as any);
-    const destRank = test[3];
-    if (piece && piece.type === 'p' && (destRank === '8' || destRank === '1')) {
-      const exp = a.solution[a.step];
-      test += exp && exp.length >= 5 ? exp[4].toLowerCase() : 'q';
-    }
-  }
+  // The student chooses the promotion piece. "e7e8" with no piece is asked for again, never guessed
+  // (and never completed from the solution, which would hand over an under-promotion).
+  if (isBarePromotion(g, test)) return { kind: 'promotion_needed' };
 
   const m = findMatchingLegalMove(g, test);
   if (!m) return { kind: 'illegal' };
@@ -375,12 +371,11 @@ function evaluateMove(a: ActiveAttemptState, raw: string): Verdict {
 
   const expected = (a.solution[a.step] || '').toLowerCase();
   const positionFen = g.fen();
-  const isLastStudentPly = a.step + 1 >= a.solution.length;
 
   let correct = m.uci === expected;
   let matedInstead = false;
-  // Lichess rule: on the final move, ANY move that checkmates is accepted.
-  if (!correct && isLastStudentPly && deliversCheckmate(positionFen, m.uci)) {
+  // Checkmate ends the game, so ANY checkmating move solves the puzzle — on the last step or earlier.
+  if (!correct && deliversCheckmate(positionFen, m.uci)) {
     correct = true;
     matedInstead = true;
   }
@@ -407,6 +402,7 @@ function evaluateMove(a: ActiveAttemptState, raw: string): Verdict {
 
 export type MoveResult =
   | { ok: true; verdict: 'illegal' }
+  | { ok: true; verdict: 'promotion_needed' }
   | { ok: true; verdict: 'wrong'; san: string; move: MoveOut; chancesLeft: number; finish?: FinishPayload; stats: PublicPuzzleStats }
   | { ok: true; verdict: 'correct'; san: string; move: MoveOut; reply: MoveOut | null; solved: boolean; finish?: FinishPayload; stats: PublicPuzzleStats }
   | { ok: true; verdict: 'finished'; finish: FinishPayload; stats: PublicPuzzleStats }
@@ -433,7 +429,7 @@ export async function submitMove(ctx: Ctx, input: { attemptId: string; move: str
       }
       const v = evaluateMove(a, input.move);
       box.v = v;
-      return v.kind === 'illegal' ? NO_CHANGE : undefined;
+      return v.kind === 'illegal' || v.kind === 'promotion_needed' ? NO_CHANGE : undefined;
     },
     { beforeWrite: ctx.beforeWrite, retryDelayMs: 0 }
   );
@@ -458,6 +454,7 @@ export async function submitMove(ctx: Ctx, input: { attemptId: string; move: str
 
   const v = box.v!;
   if (v.kind === 'illegal') return { ok: true, verdict: 'illegal' };
+  if (v.kind === 'promotion_needed') return { ok: true, verdict: 'promotion_needed' };
 
   let finish: FinishPayload | undefined;
   let stats = publicPuzzleStats(up.stats, today);

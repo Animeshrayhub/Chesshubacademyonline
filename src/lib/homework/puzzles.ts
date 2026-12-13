@@ -9,6 +9,7 @@ import {
   type Result,
 } from '../errors';
 import { Chess } from 'chess.js';
+import { findMatchingLegalMove, isBarePromotion, normalizeSolutionLine } from '../puzzles/moves';
 import type {
   DbHomeworkPuzzle, DbStudentPuzzleAttempt, DbHomeworkProgress,
   DbThemeProgress, DbChapterProgress, CreatePuzzleInput,
@@ -60,11 +61,17 @@ export async function createPuzzle(input: CreatePuzzleInput): Promise<Result<DbH
     try { new Chess(input.fen); } catch {
       return { success: false, error: new ValidationError('Invalid FEN position', {}) };
     }
+    // The solution has to be a real line from this position. It is saved as plain UCI, so a line
+    // typed as "Bxc3" or "e8=Q" is checked the same way the student's board will send it.
+    const line = normalizeSolutionLine(input.fen, input.solution);
+    if (!line.ok) {
+      return { success: false, error: new ValidationError(`The solution is not a legal line from this position — ${line.error}`, {}) };
+    }
     const admin = createSupabaseAdmin();
     const { data, error } = await admin.from('homework_puzzles').insert({
       title:       input.title,
       fen:         input.fen,
-      solution:    input.solution,
+      solution:    line.uci,
       theme:       input.theme || 'tactics',
       difficulty:  input.difficulty || 'intermediate',
       rating:      input.rating ?? 1500,
@@ -93,9 +100,32 @@ export async function updatePuzzle(
     await assertAdmin();
     const admin = createSupabaseAdmin();
     const updates: Record<string, unknown> = {};
+
+    // Changing the position or the solution: the result must still be a real line. (Editing only
+    // the title, hints or rating never re-checks the line, so an old puzzle can still be renamed.)
+    let provenLine: string[] | null = null;
+    if (input.fen !== undefined || input.solution !== undefined) {
+      let fen = input.fen;
+      let solution: unknown = input.solution;
+      if (fen === undefined || solution === undefined) {
+        const { data: current } = await admin.from('homework_puzzles').select('fen, solution').eq('id', id).maybeSingle();
+        if (!current) return { success: false, error: new NotFoundError('Puzzle not found') };
+        fen = fen ?? current.fen;
+        solution = solution ?? current.solution;
+      }
+      try { new Chess(fen); } catch {
+        return { success: false, error: new ValidationError('Invalid FEN position', {}) };
+      }
+      const line = normalizeSolutionLine(fen as string, solution);
+      if (!line.ok) {
+        return { success: false, error: new ValidationError(`The solution is not a legal line from this position — ${line.error}`, {}) };
+      }
+      provenLine = line.uci;
+    }
+
     if (input.title !== undefined)       updates.title       = input.title;
     if (input.fen !== undefined)         updates.fen         = input.fen;
-    if (input.solution !== undefined)    updates.solution    = input.solution;
+    if (input.solution !== undefined)    updates.solution    = provenLine ?? input.solution;
     if (input.theme !== undefined)       updates.theme       = input.theme;
     if (input.difficulty !== undefined)  updates.difficulty  = input.difficulty;
     if (input.rating !== undefined)      updates.rating      = input.rating;
@@ -405,7 +435,21 @@ export async function submitPuzzleMove(
       return { success: true, data: { correct: false, isComplete: true, attemptsLeft: 0, scoreEarned: attempt.score || 0, message: 'No attempts left. Click "Show Solution" to learn!' } };
     }
 
-    const solutionList: string[] = Array.isArray(puzzle.solution) ? puzzle.solution : [];
+    // The coach's line, proven legal move by move and turned into plain UCI. A line written in SAN
+    // ("Bxc3"), or with a move that cannot be played, would otherwise never match what the board
+    // sends and the student would lose every attempt to a puzzle that cannot be solved.
+    const proven = normalizeSolutionLine(puzzle.fen, puzzle.solution);
+    if (!proven.ok) {
+      console.warn(`[homework] puzzle ${puzzleId} has an unusable solution: ${proven.error}`);
+      return {
+        success: false,
+        error: new ValidationError(
+          'This puzzle has a problem and cannot be checked yet. No attempt was used — please tell your coach.',
+          {}
+        ),
+      };
+    }
+    const solutionList: string[] = proven.uci;
     const totalPlayerSteps = Math.max(1, Math.ceil(solutionList.length / 2));
 
     // The browser says which step it is on, but only the SERVER knows how far the student really got.
@@ -417,19 +461,45 @@ export async function submitPuzzleMove(
     const serverStep =
       stored?.stats.homeworkProgress && stored.stats.homeworkProgress.key === progressKey ? stored.stats.homeworkProgress.step : 0;
     const requested = Number.isFinite(moveIndex) && moveIndex >= 0 ? Math.floor(moveIndex) : 0;
-    const stepIndexNow = Math.min(requested - (requested % 2), serverStep);
+    let stepIndexNow = Math.min(requested - (requested % 2), serverStep);
+    // A coach may have shortened the line after the student started: begin again rather than guess.
+    if (stepIndexNow >= solutionList.length) stepIndexNow = 0;
     const setProgress = (step: number | null) =>
       updateStudentStats(admin, profile.id, (st) => {
         st.homeworkProgress = step === null ? null : { key: progressKey, step };
       });
     const currentStep = Math.floor(stepIndexNow / 2) + 1;
 
-    // Strict Author Line Check: validate move against exact recorded move at moveIndex
-    const expectedMove = (solutionList[stepIndexNow] || solutionList[0] || '').toLowerCase();
-    const normalizedMove = uciMove.toLowerCase();
-    const isCorrect =
-      normalizedMove === expectedMove ||
-      `${normalizedMove}q` === expectedMove; // pawn promotion default
+    // The position the student is looking at: the start, with the coach's line played up to this step.
+    const board = new Chess(puzzle.fen);
+    for (let i = 0; i < stepIndexNow; i++) {
+      const prior = findMatchingLegalMove(board, solutionList[i]);
+      if (!prior) break;
+      board.move({ from: prior.from as any, to: prior.to as any, promotion: prior.promotion as any });
+    }
+
+    // A pawn on the last rank with no piece chosen is not a move yet (the student picks the piece):
+    // nothing is counted. (The board also refuses illegal drops before they are sent; an illegal
+    // move that still arrives is simply a wrong one.)
+    const sentMove = String(uciMove).trim().slice(0, 12);
+    if (isBarePromotion(board, sentMove)) {
+      return {
+        success: true,
+        data: {
+          correct:      false,
+          isComplete:   false,
+          needsPromotion: true,
+          attemptsLeft: MAX_ATTEMPTS - attempt.attempts_used,
+          scoreEarned:  0,
+          message:      'Choose the piece you want to promote to (Queen, Rook, Bishop or Knight).',
+        },
+      };
+    }
+    const played = findMatchingLegalMove(board, sentMove);
+
+    // Strict Author Line Check: the move must be exactly the coach's move at this step.
+    const expectedMove = solutionList[stepIndexNow];
+    const isCorrect = !!played && played.uci === expectedMove;
 
     const newAttemptsUsed = attempt.attempts_used + 1;
     const attemptsLeft = MAX_ATTEMPTS - newAttemptsUsed;
@@ -512,7 +582,7 @@ export async function submitPuzzleMove(
         status:        isFailed ? (partialScore > 0 ? 'solved' : 'failed') : 'unsolved',
         attempts_used: newAttemptsUsed,
         time_seconds:  timeSeconds,
-        last_move:     uciMove,
+        last_move:     played?.uci ?? sentMove,
         score:         isFailed ? partialScore : attempt.score,
       }).eq('id', attempt.id);
       if (isFailed) await setProgress(null);

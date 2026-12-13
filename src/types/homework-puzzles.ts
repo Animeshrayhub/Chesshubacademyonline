@@ -178,6 +178,8 @@ export interface PuzzleMoveResult {
   attemptsLeft:     number;
   scoreEarned:      number;
   isPartialCredit?: boolean;
+  /** A pawn reached the last rank and no piece was named: nothing was counted, ask for the piece. */
+  needsPromotion?:  boolean;
   message:          string;
 }
 

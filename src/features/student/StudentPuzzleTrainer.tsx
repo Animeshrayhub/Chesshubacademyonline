@@ -5,7 +5,8 @@ import dynamic from 'next/dynamic';
 import { Chess } from 'chess.js';
 import { wrapChessboard } from '@/components/dashboard/ui/ChessboardWrapper';
 import { playChessSound } from '@/utils/chessAudio';
-import { findMatchingLegalMove, type MatchedMove } from '@/lib/puzzles/moves';
+import { findMatchingLegalMove, isBarePromotion, type MatchedMove } from '@/lib/puzzles/moves';
+import PromotionPicker, { type PromotionPiece } from '@/components/dashboard/ui/PromotionPicker';
 import ChessCoachAvatar, { CoachAvatarState } from '@/components/dashboard/ui/ChessCoachAvatar';
 import { customChessPieces } from '@/components/dashboard/ui/ChessPieces';
 import PuzzleAnalyticsPanel from '@/features/student/PuzzleAnalyticsPanel';
@@ -357,6 +358,21 @@ export default function StudentPuzzleTrainer() {
   const startSeq = useRef(0);
   const skipAutoStartOnce = useRef(false);
   const moveBusyRef = useRef(false);
+  /** The pending "opponent's reply" draw (cancelled if the puzzle changes or the page closes). */
+  const replyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** A pawn is on the last rank and the student has not chosen its piece yet. */
+  const [pendingPromotion, setPendingPromotion] = useState<{ from: string; to: string; color: 'w' | 'b' } | null>(null);
+  const pendingPromotionRef = useRef<{ from: string; to: string; color: 'w' | 'b' } | null>(null);
+  const openPromotionPicker = (p: { from: string; to: string; color: 'w' | 'b' } | null) => {
+    pendingPromotionRef.current = p;
+    setPendingPromotion(p);
+  };
+  useEffect(
+    () => () => {
+      if (replyTimerRef.current) clearTimeout(replyTimerRef.current);
+    },
+    []
+  );
   const ratingRef = useRef(studentRating);
   ratingRef.current = studentRating;
   const ladderRef = useRef(ladderOffset);
@@ -440,6 +456,11 @@ export default function StudentPuzzleTrainer() {
       setAttemptId(null);
       setSolutionFens([]);
       setStepReviewIndex(0);
+      if (replyTimerRef.current) {
+        clearTimeout(replyTimerRef.current);
+        replyTimerRef.current = null;
+      }
+      openPromotionPicker(null);
       moveBusyRef.current = false;
       setMoveBusy(false);
 
@@ -553,17 +574,8 @@ export default function StudentPuzzleTrainer() {
     const expectedMoveStr = currentPuzzle.solution[solutionStep];
     if (!expectedMoveStr) return false;
 
-    // Auto-complete pawn promotion if student omitted promotion letter
-    let testMove = rawMove.trim();
-    if (testMove.length === 4) {
-      const piece = chessRef.current.get(testMove.substring(0, 2) as any);
-      const destRank = testMove[3];
-      if (piece && piece.type === 'p' && (destRank === '8' || destRank === '1')) {
-        testMove = `${testMove}${expectedMoveStr.length >= 5 ? expectedMoveStr[4].toLowerCase() : 'q'}`;
-      }
-    }
-
-    const userMatched = findMatchingLegalMove(chessRef.current, testMove) || findMatchingLegalMove(chessRef.current, rawMove);
+    // The piece to promote to is chosen in the picker before a move gets here (see checkMoveUci).
+    const userMatched = findMatchingLegalMove(chessRef.current, rawMove.trim());
     const expectedMatched = findMatchingLegalMove(chessRef.current, expectedMoveStr);
     const isCorrect =
       !!userMatched &&
@@ -589,7 +601,11 @@ export default function StudentPuzzleTrainer() {
         return true;
       }
       const opponentReply = currentPuzzle.solution[nextStep];
-      setTimeout(() => {
+      // The board stays locked until the opponent's reply is on it.
+      moveBusyRef.current = true;
+      setMoveBusy(true);
+      replyTimerRef.current = setTimeout(() => {
+        replyTimerRef.current = null;
         try {
           const oppMatched = findMatchingLegalMove(chessRef.current, opponentReply);
           if (oppMatched) {
@@ -602,6 +618,9 @@ export default function StudentPuzzleTrainer() {
           if (nextStep + 1 >= currentPuzzle.solution.length) handleReplaySolved();
         } catch (e) {
           console.warn('Could not execute opponent reply:', e);
+        } finally {
+          moveBusyRef.current = false;
+          setMoveBusy(false);
         }
       }, 400);
       setFeedback({ type: 'success', text: `Best move (${userMatched.san})! Continue the combination...` });
@@ -629,13 +648,8 @@ export default function StudentPuzzleTrainer() {
     const raw = rawMove.trim();
     if (!raw) return false;
 
-    // A pawn reaching the last rank with no piece named: show a queen; the server uses the right one.
-    let local = raw;
-    if (/^[a-h][1-8][a-h][1-8]$/i.test(raw)) {
-      const piece = chessRef.current.get(raw.substring(0, 2).toLowerCase() as any);
-      if (piece && piece.type === 'p' && (raw[3] === '8' || raw[3] === '1')) local = `${raw}q`;
-    }
-    const m = findMatchingLegalMove(chessRef.current, local);
+    // A pawn reaching the last rank never gets here without its piece: checkMoveUci opens the picker.
+    const m = findMatchingLegalMove(chessRef.current, raw);
     if (!m) {
       setFeedback({ type: 'warn', text: 'That move is not legal in this position.' });
       return false;
@@ -704,6 +718,11 @@ export default function StudentPuzzleTrainer() {
       setFeedback({ type: 'warn', text: 'That move is not legal in this position.' });
       return;
     }
+    if (d.verdict === 'promotion_needed') {
+      takeBackOptimisticMove();
+      setFeedback({ type: 'warn', text: 'Choose the piece you want to promote to (Queen, Rook, Bishop or Knight).' });
+      return;
+    }
     if (d.verdict === 'finished') {
       applyFinish(d.finish, d.stats);
       return;
@@ -746,7 +765,12 @@ export default function StudentPuzzleTrainer() {
     };
 
     if (d.reply) {
-      setTimeout(() => {
+      // The board stays locked until the opponent's reply is drawn, so a fast next move can never
+      // meet a board that is still waiting for it.
+      moveBusyRef.current = true;
+      setMoveBusy(true);
+      replyTimerRef.current = setTimeout(() => {
+        replyTimerRef.current = null;
         try {
           chessRef.current.move({ from: d.reply.from, to: d.reply.to, promotion: d.reply.promotion });
           setLastMoveSquares({ from: d.reply.from, to: d.reply.to });
@@ -754,6 +778,9 @@ export default function StudentPuzzleTrainer() {
           playChessSound(d.reply.captured ? 'capture' : 'move');
         } catch (e) {
           console.warn('Could not execute opponent reply:', e);
+        } finally {
+          moveBusyRef.current = false;
+          setMoveBusy(false);
         }
         finishAfterReply();
       }, 400);
@@ -771,8 +798,28 @@ export default function StudentPuzzleTrainer() {
   const checkMoveUci = (rawMove: string): boolean => {
     if (!currentPuzzle || isSolved || isFailed || isReplayingSolution) return false;
     if (!rawMove || !rawMove.trim()) return false;
+    // One move at a time: not while the server is checking one, the opponent's reply is being drawn,
+    // or the student is still choosing a promotion piece.
+    if (moveBusyRef.current || pendingPromotionRef.current) return false;
+
+    // A pawn reaching the last rank: the STUDENT picks the piece (it may need to be a knight).
+    const bare = /^([a-h][1-8])[-\s]?([a-h][1-8])$/i.exec(rawMove.trim());
+    if (bare && isBarePromotion(chessRef.current, rawMove)) {
+      setSelectedSquare(null);
+      setCustomSquareStyles({});
+      openPromotionPicker({ from: bare[1].toLowerCase(), to: bare[2].toLowerCase(), color: chessRef.current.turn() });
+      return false; // the pawn goes back to its square until a piece is chosen
+    }
+
     if (attemptId) return submitLiveMove(rawMove);
     return checkMoveLocal(rawMove);
+  };
+
+  const choosePromotion = (piece: PromotionPiece) => {
+    const p = pendingPromotionRef.current;
+    if (!p) return;
+    openPromotionPicker(null);
+    checkMoveUci(`${p.from}${p.to}${piece}`);
   };
 
   // Automated solution playback when puzzle fails or is forfeited
@@ -1527,8 +1574,16 @@ export default function StudentPuzzleTrainer() {
                 boxShadow: '0 10px 25px rgba(0,0,0,0.5)',
               }}
               animationDuration={250}
-              arePiecesDraggable={!isSolved && !isFailed && !isReplayingSolution && !loading}
+              arePiecesDraggable={!isSolved && !isFailed && !isReplayingSolution && !loading && !moveBusy && !pendingPromotion}
             />
+
+            {pendingPromotion && (
+              <PromotionPicker
+                color={pendingPromotion.color}
+                onPick={choosePromotion}
+                onCancel={() => openPromotionPicker(null)}
+              />
+            )}
           </div>
 
           {/* Board Utility Bar: Flip Board + Reset */}

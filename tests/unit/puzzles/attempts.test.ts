@@ -206,11 +206,20 @@ describe('finishing a puzzle', () => {
     expect(m3.finish.result).toBe('solved');
   });
 
-  it('accepts SAN as well as UCI, and fills in a missing promotion piece', async () => {
+  it('accepts SAN as well as UCI, with the promotion piece named', async () => {
     const pool = [promo];
     const a = await begin(pool);
-    const r: any = await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'e7e8' }); // no "=Q"
+    const r: any = await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'e8=Q' });
     expect(r).toMatchObject({ verdict: 'correct', solved: true });
+  });
+
+  it('a promotion with no piece named is asked for again — it is not guessed and costs nothing', async () => {
+    const pool = [promo];
+    const a = await begin(pool);
+    const r: any = await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'e7e8' });
+    expect(r).toEqual({ ok: true, verdict: 'promotion_needed' });
+    expect(statsOf().activeAttempt?.wrongMoves).toBe(0);
+    expect(statsOf().activeAttempt?.step).toBe(0);
   });
 
   it('accepts ANY move that checkmates on the final move (Lichess rule)', async () => {
@@ -226,6 +235,97 @@ describe('finishing a puzzle', () => {
     const a = await begin(pool);
     const r = await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'e1e1' });
     expect(r).toEqual({ ok: true, verdict: 'illegal' });
+    expect(statsOf().activeAttempt?.wrongMoves).toBe(0);
+  });
+});
+
+// ─── The check itself: early mates, promotion piece, SAN solutions ───────────
+
+describe('checkmate ends the puzzle at any step, not only the last', () => {
+  // Re8# mates at once, but the author's line is longer (a quiet move first).
+  const slowMate = (line: string[]): P => ({ id: 'slow', rating: 1300, fen: MATE_FEN, solution: line, themes: ['mate'], category: 'TACTICS', sideToMove: 'white' });
+
+  it('a mate on the FIRST step solves a 3-move line', async () => {
+    const pool = [slowMate(['a1a2', 'g8h8', 'e1e8'])];
+    const a = await begin(pool);
+    const r: any = await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'e1e8' });
+    expect(r).toMatchObject({ verdict: 'correct', solved: true, reply: null });
+    expect(r.finish.result).toBe('solved');
+    expect(statsOf().activeAttempt).toBeFalsy();
+  });
+
+  it('a mate on a MIDDLE step solves a 5-move line, after the earlier steps were played as written', async () => {
+    const pool = [slowMate(['a1a2', 'g8h8', 'a2a3', 'h8g8', 'e1e8'])];
+    const a = await begin(pool);
+    const m1: any = await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'a1a2' });
+    expect(m1).toMatchObject({ verdict: 'correct', solved: false });
+    expect(m1.reply.uci).toBe('g8h8');
+    const m2: any = await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'a2a8' }); // not the planned a2a3, but mate
+    expect(m2).toMatchObject({ verdict: 'correct', solved: true });
+  });
+
+  it('a move that only gives check, or does nothing, is still wrong at that step', async () => {
+    const pool = [slowMate(['a1a2', 'g8h8', 'e1e8'])];
+    const a = await begin(pool);
+    const r: any = await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'a1b1' });
+    expect(r).toMatchObject({ verdict: 'wrong' });
+    expect(statsOf().activeAttempt?.wrongMoves).toBe(1);
+  });
+});
+
+describe('the student chooses the promotion piece', () => {
+  const knightPromo: P = { id: 'knight-promo', rating: 1500, fen: '8/4P1k1/8/8/8/8/8/6K1 w - - 0 1', solution: ['e7e8n'], themes: ['underPromotion'], category: 'TACTICS', sideToMove: 'white' };
+
+  it('the right piece solves it; any other piece is a wrong move that costs a chance', async () => {
+    const pool = [knightPromo];
+    const a = await begin(pool);
+    const q: any = await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'e7e8q' });
+    expect(q).toMatchObject({ verdict: 'wrong', chancesLeft: MAX_CHANCES - 1 });
+    const r: any = await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'e7e8r' });
+    expect(r).toMatchObject({ verdict: 'wrong', chancesLeft: MAX_CHANCES - 2 });
+    const n: any = await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'e7e8n' });
+    expect(n).toMatchObject({ verdict: 'correct', solved: true });
+  });
+
+  it('sending no piece never reveals or picks the knight', async () => {
+    const pool = [knightPromo];
+    const a = await begin(pool);
+    const r: any = await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'e7e8' });
+    expect(r).toEqual({ ok: true, verdict: 'promotion_needed' });
+    expect(JSON.stringify(r)).not.toMatch(/n\b|knight/i);
+    expect(statsOf().activeAttempt).toMatchObject({ wrongMoves: 0, step: 0 });
+  });
+
+  it('written as SAN, the piece counts the same way', async () => {
+    const pool = [knightPromo];
+    const a = await begin(pool);
+    expect(await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'e8=Q' })).toMatchObject({ verdict: 'wrong' });
+    expect(await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'e8=N+' })).toMatchObject({ verdict: 'correct', solved: true });
+  });
+});
+
+describe('two captures onto one square are not mixed up (Bxc3 / bxc3)', () => {
+  const FEN = '4k3/8/8/8/8/2n5/1P1B4/4K3 w - - 0 1';
+  const caps = (line: string[]): P => ({ id: 'caps', rating: 1200, fen: FEN, solution: line, themes: ['advantage'], category: 'TACTICS', sideToMove: 'white' });
+
+  it('a bishop-capture solution is not satisfied by the pawn capture, and the reverse', async () => {
+    const bishopPool = [caps(['Bxc3'])]; // authored as SAN
+    const a = await begin(bishopPool);
+    expect(await submitMove(ctx(bishopPool), { attemptId: a.attemptId, move: 'b2c3' })).toMatchObject({ verdict: 'wrong' });
+    expect(await submitMove(ctx(bishopPool), { attemptId: a.attemptId, move: 'Bxc3' })).toMatchObject({ verdict: 'correct', solved: true });
+  });
+
+  it('a pawn-capture solution is not satisfied by the bishop capture', async () => {
+    const pawnPool = [caps(['bxc3'])];
+    const a = await begin(pawnPool);
+    expect(await submitMove(ctx(pawnPool), { attemptId: a.attemptId, move: 'Bxc3' })).toMatchObject({ verdict: 'wrong' });
+    expect(await submitMove(ctx(pawnPool), { attemptId: a.attemptId, move: 'b2c3' })).toMatchObject({ verdict: 'correct', solved: true });
+  });
+
+  it('a sloppy spelling that fits both captures is refused, not counted against the student', async () => {
+    const pool = [caps(['Bxc3'])];
+    const a = await begin(pool);
+    expect(await submitMove(ctx(pool), { attemptId: a.attemptId, move: 'bc3' })).toEqual({ ok: true, verdict: 'illegal' });
     expect(statsOf().activeAttempt?.wrongMoves).toBe(0);
   });
 });

@@ -13,6 +13,8 @@ import { THEME_CONFIG, MAX_ATTEMPTS } from '@/types/homework-puzzles';
 
 import ChessCoachAvatar, { CoachAvatarState } from '@/components/dashboard/ui/ChessCoachAvatar';
 import { wrapChessboard } from '@/components/dashboard/ui/ChessboardWrapper';
+import PromotionPicker, { type PromotionPiece } from '@/components/dashboard/ui/PromotionPicker';
+import { isPromotionMove } from '@/lib/puzzles/moves';
 
 const ChessboardComponent = dynamic(
   () =>
@@ -91,6 +93,8 @@ export default function HomeworkPuzzleSolver({
   const [wrongSquare, setWrongSquare]  = useState<string | null>(null);
   const [selectedSquare, setSelectedSquare] = useState<string | null>(null);
   const [optionSquares, setOptionSquares] = useState<Record<string, React.CSSProperties>>({});
+  /** A pawn is on the last rank and the student has not chosen its piece yet. */
+  const [pendingPromotion, setPendingPromotion] = useState<{ from: string; to: string; color: 'w' | 'b' } | null>(null);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
 
   const isAlreadySolved = attempt?.status === 'solved';
@@ -163,27 +167,17 @@ export default function HomeworkPuzzleSolver({
     }
   }, [status]);
 
-  // Main move handler — supports both positional args and object params
-  const onDrop = useCallback(async (
-    sourceOrObj: any,
-    targetArg?: string,
-    piece?: string
+  // Sends one move to the server, which alone decides whether it is the right one.
+  // `promotion` is the piece the student chose when a pawn reached the last rank.
+  const submitMove = useCallback(async (
+    sourceSquare: string,
+    targetSquare: string,
+    promotion?: PromotionPiece
   ): Promise<boolean> => {
-    let sourceSquare: string = '';
-    let targetSquare: string = '';
-
-    if (typeof sourceOrObj === 'object' && sourceOrObj !== null && 'sourceSquare' in sourceOrObj) {
-      sourceSquare = sourceOrObj.sourceSquare;
-      targetSquare = sourceOrObj.targetSquare;
-    } else {
-      sourceSquare = String(sourceOrObj || '');
-      targetSquare = targetArg || '';
-    }
-
     if (status === 'solved' || status === 'failed' || isSubmitting || !targetSquare) return false;
     if (isPreviouslyDone) return false;
 
-    const uciMove = `${sourceSquare}${targetSquare}`;
+    const uciMove = `${sourceSquare}${targetSquare}${promotion ?? ''}`;
     setIsSubmitting(true);
     setSelectedSquare(null);
     setOptionSquares({});
@@ -209,10 +203,19 @@ export default function HomeworkPuzzleSolver({
       }
       const result: PuzzleMoveResult = json.result;
 
+      // The server asked for the promotion piece (nothing was counted): show the picker again.
+      if (result.needsPromotion) {
+        setFen(gameRef.current.fen());
+        setStatus('idle');
+        setMessage({ text: result.message, type: 'info' });
+        setPendingPromotion({ from: sourceSquare, to: targetSquare, color: gameRef.current.turn() });
+        return false;
+      }
+
       if (result.correct) {
         // Apply student's move on board
         try {
-          gameRef.current.move({ from: sourceSquare as any, to: targetSquare as any, promotion: 'q' });
+          gameRef.current.move({ from: sourceSquare as any, to: targetSquare as any, promotion: promotion as any });
         } catch {}
         flashSquare(targetSquare, 'right');
 
@@ -268,6 +271,53 @@ export default function HomeworkPuzzleSolver({
       setIsSubmitting(false);
     }
   }, [status, isSubmitting, isPreviouslyDone, assignmentId, puzzle.id, attemptsUsed, elapsedSeconds, currentMoveIndex, flashSquare]);
+
+  // Board drop — supports both positional args and object params
+  const onDrop = useCallback((
+    sourceOrObj: any,
+    targetArg?: string,
+    _piece?: string
+  ): boolean => {
+    let sourceSquare: string = '';
+    let targetSquare: string = '';
+
+    if (typeof sourceOrObj === 'object' && sourceOrObj !== null && 'sourceSquare' in sourceOrObj) {
+      sourceSquare = sourceOrObj.sourceSquare;
+      targetSquare = sourceOrObj.targetSquare;
+    } else {
+      sourceSquare = String(sourceOrObj || '');
+      targetSquare = targetArg || '';
+    }
+
+    if (status === 'solved' || status === 'failed' || isSubmitting || isPreviouslyDone || pendingPromotion || !targetSquare) return false;
+
+    // An illegal drop snaps back and costs nothing: it never reaches the server.
+    const isLegal = gameRef.current
+      .moves({ verbose: true })
+      .some((m: any) => m.from === sourceSquare && m.to === targetSquare);
+    if (!isLegal) {
+      if (sourceSquare !== targetSquare) setMessage({ text: 'That move is not legal here — try again.', type: 'warn' });
+      return false;
+    }
+
+    // A pawn reaching the last rank: the STUDENT picks the piece (it may need to be a knight).
+    if (isPromotionMove(gameRef.current, sourceSquare, targetSquare)) {
+      setSelectedSquare(null);
+      setOptionSquares({});
+      setPendingPromotion({ from: sourceSquare, to: targetSquare, color: gameRef.current.turn() });
+      return false; // the pawn goes back until a piece is chosen
+    }
+
+    void submitMove(sourceSquare, targetSquare);
+    return true; // shown at once; the server's answer puts the board right if it was wrong
+  }, [status, isSubmitting, isPreviouslyDone, pendingPromotion, submitMove]);
+
+  const choosePromotion = useCallback((piece: PromotionPiece) => {
+    const p = pendingPromotion;
+    if (!p) return;
+    setPendingPromotion(null);
+    void submitMove(p.from, p.to, piece);
+  }, [pendingPromotion, submitMove]);
 
   // Request AI hint
   const handleHint = useCallback(async () => {
@@ -423,16 +473,23 @@ export default function HomeworkPuzzleSolver({
             <span>{playerColor === 'white' ? 'White' : 'Black'} to move</span>
           </div>
 
-          <div className="w-full max-w-[420px] rounded-xl overflow-hidden shadow-md">
+          <div className="relative w-full max-w-[420px] rounded-xl overflow-hidden shadow-md">
             <ChessboardComponent
               position={fen}
               onPieceDrop={onDrop}
               onSquareClick={onSquareClick}
               boardOrientation={playerColor}
-              arePiecesDraggable={!isDone && !isSubmitting}
+              arePiecesDraggable={!isDone && !isSubmitting && !pendingPromotion}
               customSquareStyles={customSquareStyles}
               animationDuration={250}
             />
+            {pendingPromotion && (
+              <PromotionPicker
+                color={pendingPromotion.color}
+                onPick={choosePromotion}
+                onCancel={() => setPendingPromotion(null)}
+              />
+            )}
           </div>
 
           {/* Timer */}

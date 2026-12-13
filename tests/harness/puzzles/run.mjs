@@ -44,6 +44,13 @@ async function typeMove(page, mv) {
   await input.press('Enter');
 }
 const apiLog = (page) => page.evaluate(() => window.__api);
+/** The server keeps the day's puzzle for a few minutes, so ask Random Practice for a specific one. */
+async function openPuzzle(page, id) {
+  await page.locator('button:has-text("Random Practice")').click();
+  await page.waitForFunction((pid) => new RegExp('Puzzle ID:\\s*' + pid).test(document.body.innerText), id, { timeout: 15000 });
+}
+const shown = (loc) => loc.waitFor({ state: 'visible', timeout: 3000 }).then(() => true, () => false);
+const hidden = (loc) => loc.waitFor({ state: 'hidden', timeout: 3000 }).then(() => true, () => false);
 /** Wait until the board shows a given piece placement (first FEN field) — proves what the student sees. */
 async function boardHas(page, square, pieceHint) {
   try {
@@ -208,6 +215,96 @@ console.log('\n== H. A phone-sized screen ==');
   const m = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, iw: window.innerWidth, b: document.querySelector('[data-square="a1"]')?.getBoundingClientRect() }));
   check('H1 no sideways scrolling at 390px wide', m.sw <= m.iw + 1, JSON.stringify({ sw: m.sw, iw: m.iw }));
   check('H2 the board is fully on screen', !!m.b && m.b.left >= 0 && m.b.right <= m.iw + 1, JSON.stringify(m.b));
+  await context.close();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════
+console.log('\n== I. A pawn reaching the last rank: the student picks the piece ==');
+{
+  await reset({ pool: 'promo' });
+  const { page, context } = await openPage();
+  await waitText(page, /6 chances remaining/);
+  await openPuzzle(page, 'kp');
+  const moves = async () => (await apiLog(page)).filter((l) => l.body?.action === 'move');
+  const picker = page.locator('[data-testid="promotion-picker"]');
+
+  await page.locator('[data-square="e7"]').click();
+  await page.locator('[data-square="e8"]').click();
+  check('I1 reaching the last rank opens "Promote to…" with all four pieces', (await shown(picker)) && (await page.locator('[data-testid^="promote-"]').count()) === 4);
+  check('I2 nothing was sent to the server yet', (await moves()).length === 0);
+
+  await page.keyboard.press('Escape');
+  check('I3 Escape closes it and still sends nothing', (await hidden(picker)) && (await moves()).length === 0 && (await state()).stats.activeAttempt?.wrongMoves === 0);
+
+  await page.locator('[data-square="e7"]').click();
+  await page.locator('[data-square="e8"]').click();
+  await page.locator('[data-testid="promote-q"]').click();
+  check('I4 choosing a queen sends e7e8q and it is a wrong move (this one needs a knight)', (await waitText(page, /5 chances remaining/)) && (await moves())[0]?.body?.move === 'e7e8q', JSON.stringify((await moves()).map((m) => m.body?.move)));
+  check('I5 the pawn is back on e7 after the wrong piece', await boardHas(page, 'e7', true));
+
+  await page.locator('[data-square="e7"]').click();
+  await page.locator('[data-square="e8"]').click();
+  await page.locator('[data-testid="promote-n"]').click();
+  check('I6 choosing the knight solves it', await waitText(page, /PUZZLE SOLVED/));
+  check('I7 the server was sent e7e8n', (await moves()).map((m) => m.body?.move).includes('e7e8n'));
+
+  // typing the move without a piece also asks for the piece instead of guessing a queen
+  await reset({ pool: 'promo' });
+  await page.reload();
+  await page.waitForSelector('[data-square="e1"]');
+  await waitText(page, /6 chances remaining/);
+  await openPuzzle(page, 'kp');
+  const before = (await moves()).length;
+  await typeMove(page, 'e7e8');
+  check('I8 typing "e7e8" with no piece opens the picker too, and sends nothing', (await shown(picker)) && (await moves()).length === before);
+  await context.close();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════
+console.log('\n== J. The board is locked until the opponent\'s reply is drawn ==');
+{
+  await reset({ pool: 'comboOnly' });
+  const { page, context } = await openPage();
+  await waitText(page, /6 chances remaining/);
+  await openPuzzle(page, 'combo');
+  const setInput = (mv) => page.evaluate((m) => {
+    const input = document.querySelector('input[placeholder^="Play on board"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, m);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }, mv);
+  const enter = () => page.evaluate(() => {
+    document.querySelector('input[placeholder^="Play on board"]').form.requestSubmit(); // same as pressing Enter / Submit
+  });
+  const moveCalls = async () => (await apiLog(page)).filter((l) => l.body?.action === 'move').length;
+
+  await typeMove(page, 'c4f7'); // correct; the opponent's reply is drawn 0.4 s later
+  await page.waitForFunction(() => window.__api.some((l) => l.body?.action === 'move' && l.response)); // answer received
+  await setInput('f3e5'); // the next move, right away — inside the 0.4 s gap
+  await enter();
+  await sleep(150);
+  check('J1 a move made in the gap is NOT sent (board still locked)', (await moveCalls()) === 1, 'move calls: ' + (await moveCalls()));
+  check('J2 and no false "not legal" message appears', !/not legal/i.test(await bodyText(page)));
+
+  check('J3 the opponent\'s reply is then drawn (king leaves e8)', await boardHas(page, 'e8', null));
+  await sleep(100);
+  await typeMove(page, 'f3e5');
+  const two = await page.waitForFunction(() => window.__api.filter((l) => l.body?.action === 'move' && l.response).length === 2, null, { timeout: 5000 }).then(() => true, () => false);
+  check('J4 once the reply is on the board, the next move is accepted (step 4 reached)', two && (await state()).stats.activeAttempt?.step === 4, 'move calls: ' + (await moveCalls()));
+  check('J5 no mistake was counted for any of it', (await state()).stats.activeAttempt?.wrongMoves === 0);
+  await context.close();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════
+console.log('\n== K. A checkmate ends the puzzle at once, even when the planned line is longer ==');
+{
+  await reset({ pool: 'slowmate' });
+  const { page, context } = await openPage();
+  await waitText(page, /6 chances remaining/);
+  await openPuzzle(page, 'sm');
+  await typeMove(page, 'e1e8'); // mate in one; the planned line starts with a quiet rook move
+  check('K1 the mating move solves it at once', await waitText(page, /PUZZLE SOLVED/));
+  const s = await state();
+  check('K2 server: solved, no chance lost, one result saved', s.results.length === 1 && s.results[0].solved === true && s.results[0].attempts === 1 && s.stats.activeAttempt === null, JSON.stringify(s.results[0]));
   await context.close();
 }
 

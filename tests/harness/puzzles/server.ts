@@ -31,9 +31,15 @@ const MATE_FEN = '6k1/5ppp/8/8/8/8/5PPP/R3R1K1 w - - 0 1';
 const COMBO_FEN = 'r1bqkb1r/pppp1ppp/2n5/4p3/2B1n3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 4';
 const mate = (id: string, rating = 1100) => ({ id, rating, fen: MATE_FEN, solution: ['e1e8'], themes: ['mateIn1'], category: 'TACTICS', sideToMove: 'white' as const });
 const combo = { id: 'combo', rating: 1300, fen: COMBO_FEN, solution: ['c4f7', 'e8f7', 'f3e5', 'c6e5', 'd1h5'], themes: ['fork'], category: 'TACTICS', sideToMove: 'white' as const };
+// a pawn that must become a KNIGHT (a queen is wrong), and a line whose quickest finish is not the planned one
+const knightPromo = { id: 'kp', rating: 1500, fen: '8/4P1k1/8/8/8/8/8/6K1 w - - 0 1', solution: ['e7e8n'], themes: ['underPromotion'], category: 'TACTICS', sideToMove: 'white' as const };
+const slowMate = { id: 'sm', rating: 1300, fen: MATE_FEN, solution: ['a1a2', 'g8h8', 'e1e8'], themes: ['mate'], category: 'TACTICS', sideToMove: 'white' as const };
 const POOLS: Record<string, any[]> = {
   normal: [mate('m1'), mate('m2'), mate('m3'), mate('m4'), mate('m5'), mate('m6'), combo],
   single: [mate('m1')],
+  comboOnly: [combo],
+  promo: [knightPromo],
+  slowmate: [slowMate],
   empty: [],
 };
 
